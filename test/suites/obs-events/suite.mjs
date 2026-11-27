@@ -680,15 +680,19 @@ export default {
 
 			if (!original) return "no current scene collection";
 
-			const first = await happens(() => cdp.call("obs_add_scene_collection", "EvOther"), { sceneCollectionChanged: 1 });
+			// The dual output canvas goes away and comes back with the collection, which is its own pair of events
+			const expected = { sceneCollectionChanged: 1, dualOutputAvailabilityChanged: 2 };
+			const changed = async () => (await events()).find((e) => e.event === "sceneCollectionChanged");
+
+			const first = await happens(() => cdp.call("obs_add_scene_collection", "EvOther"), expected);
 			if (first) return `new collection: ${first}`;
 
-			if ((await events())[0].name !== "EvOther") return `payload ${JSON.stringify((await events())[0])}`;
+			if ((await changed()).name !== "EvOther") return `payload ${JSON.stringify(await changed())}`;
 
-			const back = await happens(() => cdp.call("obs_set_current_scene_collection", original), { sceneCollectionChanged: 1 });
+			const back = await happens(() => cdp.call("obs_set_current_scene_collection", original), expected);
 			if (back) return `switch back: ${back}`;
 
-			if ((await events())[0].name !== original) return `payload ${JSON.stringify((await events())[0])}`;
+			if ((await changed()).name !== original) return `payload ${JSON.stringify(await changed())}`;
 		});
 
 		await r.step("events flow again after the switch", async () => {

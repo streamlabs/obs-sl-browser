@@ -29,10 +29,18 @@
  * rtmp://127.0.0.1:1/none where nothing is listening, to check a resize is refused while it runs -
  * so a manual run does briefly bring an output up and stop it again. The settings tests write
  * rtmp://127.0.0.1 and never start it.
+ *
+ * dualOutputAvailabilityChanged is checked from here, after the in-page tests, because it needs a receiver
+ * and a scene collection switch. The switch is the last thing done, and returns to the original collection.
  */
 
 import { join } from "node:path";
 import { results } from "../../harness/suite.mjs";
+
+// Longer than the receiver's hop through the browser process, so a stray event would have arrived
+const SETTLE_MS = 800;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export default {
 	name: "dual-output-api",
@@ -60,6 +68,56 @@ export default {
 			return r.list;
 		}
 
-		return summary.results;
+		const events = async () => (await cdp.inbox()).map((args) => JSON.parse(args[0])).filter((e) => e.event === "dualOutputAvailabilityChanged");
+		const clear = () => cdp.evaluate("window.__sltInbox.length = 0");
+		const availability = (evs) => JSON.stringify(evs.map((e) => e.available));
+
+		const registered = await cdp.listen("slabsGlobal", "events_registerReceiver");
+
+		if (registered.__missing)
+		{
+			r.fail("register the receiver", "events_registerReceiver is not exposed");
+			return [...summary.results, ...r.list];
+		}
+
+		await r.step("no availability event from setEnabled, setCanvasSize or scene calls", async () => {
+			const before = await cdp.call("dualoutput_getState");
+
+			await clear();
+			await cdp.call("dualoutput_setEnabled", !before.enabled);
+			await cdp.call("dualoutput_setEnabled", before.enabled);
+			await cdp.call("dualoutput_setCanvasSize", 720, 1280);
+			await cdp.call("dualoutput_setCanvasSize", before.canvas.width, before.canvas.height);
+			await cdp.call("obs_create_scene", "__slt_avail", "vertical");
+			await cdp.call("obs_source_destroy", "__slt_avail");
+			await sleep(SETTLE_MS);
+
+			const got = await events();
+
+			if (got.length) return `got ${JSON.stringify(got)}`;
+		});
+
+		await r.step("a scene collection switch sends available false, then true, and getState agrees", async () => {
+			const original = (await cdp.call("obs_get_current_scene_collection")).name;
+
+			if (!original) return "no current scene collection";
+
+			await clear();
+			await cdp.call("obs_add_scene_collection", "__slt_dual_switch");
+			await sleep(SETTLE_MS);
+
+			const got = await events();
+
+			if (availability(got) !== "[false,true]") return `got ${JSON.stringify(got)}`;
+			if (got.some((e) => "error" in e)) return `unexpected error in ${JSON.stringify(got)}`;
+			if (!(await cdp.call("dualoutput_getState")).available) return "getState.available is false after the switch";
+
+			await cdp.call("obs_set_current_scene_collection", original);
+			await sleep(SETTLE_MS);
+
+			if ((await cdp.call("obs_get_current_scene_collection")).name !== original) return "the original collection was not restored";
+		});
+
+		return [...summary.results, ...r.list];
 	},
 };

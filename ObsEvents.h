@@ -34,6 +34,9 @@ public:
 
 	// The functions below touch frontend state and are called on the Qt UI thread
 
+	// Not held back while obs loads or a collection switches: the switch is what changes it
+	void dualOutputAvailabilityChanged(bool available, const std::string &error);
+
 	json11::Json outputState();
 	void settleFailedStart(const char *output, bool active);
 	static json11::Json theme();
