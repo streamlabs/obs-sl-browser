@@ -9,7 +9,7 @@
  * filter up by name among the public sources, so no filter can be named to either call yet.
  */
 
-import { results } from "../../harness/suite.mjs";
+import { results, until } from "../../harness/suite.mjs";
 
 const describe = (reply) => JSON.stringify(reply)?.slice(0, 200);
 
@@ -27,6 +27,16 @@ export default {
 			if (typeof reply?.error !== "string") return `expected an error, got ${describe(reply)}`;
 			if (!pattern.test(reply.error)) return `the error is ${JSON.stringify(reply.error)}, wanted ${pattern}`;
 		};
+
+		// The collection can still be loading when the page connects
+		await r.step("the collection's sources are loaded", async () => {
+			const loaded = async () => {
+				for (const name of ["FltOther", "FltColor"])
+					if (typeof (await cdp.call("obs_source_get_info", name))?.error === "string") return false;
+				return true;
+			};
+			if (!(await until(loaded, { timeoutMs: 15000, everyMs: 250 }))) return "FltOther and FltColor never loaded";
+		});
 
 		await r.step("add: an unknown source is an error", async () =>
 			wantError(await cdp.call("obs_source_filter_add", "NoSuchSource", "FltCorrection"), /source named NoSuchSource/));
