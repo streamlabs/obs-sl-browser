@@ -676,6 +676,7 @@ void BrowserClient::OnLoadEnd(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, 
 
 void BrowserClient::OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser, TerminationStatus, int, const CefString &)
 {
+	++m_rendererGeneration;
 	RemoveBrowserFromCallback(browser);
 }
 

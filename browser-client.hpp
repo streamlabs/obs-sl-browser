@@ -2,6 +2,7 @@
 
 #include "cef-headers.hpp"
 
+#include <atomic>
 #include <functional>
 #include <deque>
 #include <map>
@@ -118,6 +119,7 @@ private:
 	bool m_reroute_audio = true;
 	bool m_isMain = false;
 	std::weak_ptr<BrowserElements> m_elements;
+	std::atomic<int> m_rendererGeneration{0};
 	std::function<void()> m_onBeforeClose;
 	std::recursive_mutex m_recursiveMutex;
 	std::map<int32_t, CefRefPtr<CefBrowser>> m_callbackDictionary;
