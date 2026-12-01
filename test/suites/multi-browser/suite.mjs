@@ -287,6 +287,17 @@ export default {
 				if (!isError(await cdp.call("tabs_hideWindow", 999))) return "an unknown uid did not error";
 			});
 
+			await r.step("tabs_getIsWindowHidden follows the latest of back-to-back hide and show calls", async () => {
+				// Read right after the second call returns, while the first one may still be queued on the ui thread
+				for (let i = 0; i < 20; i++) {
+					const hideLast = i % 2 === 0;
+					await cdp.call(hideLast ? "tabs_showWindow" : "tabs_hideWindow", 101);
+					await cdp.call(hideLast ? "tabs_hideWindow" : "tabs_showWindow", 101);
+					const state = await cdp.call("tabs_getIsWindowHidden", 101);
+					if (state.result !== hideLast) return `round ${i}: last call was ${hideLast ? "hide" : "show"}, got ${JSON.stringify(state)}`;
+				}
+			});
+
 			/* ---------------------------------------------------------------- readiness --- */
 
 			await r.step("tabs_createWindow replies once the tab exists: an immediate hide, show, resize and cef id all work", async () => {
@@ -646,6 +657,9 @@ export default {
 					"through a junction": join(junction, "outside.png"),
 					"a UNC path": "\\\\127.0.0.1\\share\\a.png",
 					"a UNC path with forward slashes": "//127.0.0.1/share/a.png",
+					"a UNC path starting backslash-slash": "\\/127.0.0.1/share/a.png",
+					"a UNC path starting slash-backslash": "/\\127.0.0.1\\share\\a.png",
+					"a device path with mixed separators": `\\/?/${iconDir.png}`,
 					"a device path to a real icon": `\\\\?\\${iconDir.png}`,
 					"a dot device path to a real icon": `\\\\.\\${iconDir.png}`,
 					"a relative path": "icon.png",

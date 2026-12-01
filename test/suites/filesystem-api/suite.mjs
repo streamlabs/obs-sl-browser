@@ -27,7 +27,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 import { results, until } from "../../harness/suite.mjs";
 import { buildZip, serveBytes } from "./fixture.mjs";
@@ -496,11 +496,20 @@ export default {
 
 			// The logs directory is listed first, so a failure there leaves nothing collected. A partial
 			// report is not reachable here: the stages after it read ProgramData, which is not scratch.
-			await r.step("fs_getLogsReportString reports why nothing could be collected, not 'Empty Report'", async () => {
+			const scratchAppData = join(import.meta.dirname, "..", "..", ".home", "AppData", "Roaming");
+			const inScratchProfile = !!obs?.pid && !!process.env.APPDATA && resolve(process.env.APPDATA).toLowerCase() === resolve(scratchAppData).toLowerCase();
+
+			if (!inScratchProfile) {
+				r.skip("fs_getLogsReportString reports why nothing could be collected, not 'Empty Report'",
+					"not running against the scratch profile, and this step changes the permissions of the logs directory");
+			} else await r.step("fs_getLogsReportString reports why nothing could be collected, not 'Empty Report'", async () => {
 				const logsDir = join(process.env.APPDATA, "obs-studio", "logs");
 				const everyone = "*S-1-1-0";
+				// Only the DACL, so putting it back needs no privilege to change the owner. Not Get-Acl: with the scratch USERPROFILE powershell cannot load its security module
+				const powershell = (script, sddl) => execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { stdio: "pipe", env: { ...process.env, SLT_DIR: logsDir, SLT_SDDL: sddl } }).toString().trim();
 
 				mkdirSync(logsDir, { recursive: true });
+				const savedSddl = powershell("[System.IO.Directory]::GetAccessControl($env:SLT_DIR, 'Access').GetSecurityDescriptorSddlForm('Access')", "x");
 				execFileSync("icacls", [logsDir, "/deny", `${everyone}:(RD)`], { stdio: "pipe" });
 				try {
 					const res = await cdp.call("fs_getLogsReportString");
@@ -511,7 +520,7 @@ export default {
 						return `the error does not carry the exception: ${short(res)}`;
 					}
 				} finally {
-					execFileSync("icacls", [logsDir, "/remove:d", everyone], { stdio: "pipe" });
+					powershell("$a = [System.IO.Directory]::GetAccessControl($env:SLT_DIR, 'Access'); $a.SetSecurityDescriptorSddlForm($env:SLT_SDDL, 'Access'); [System.IO.Directory]::SetAccessControl($env:SLT_DIR, $a)", savedSddl);
 				}
 			});
 

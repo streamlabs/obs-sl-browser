@@ -216,7 +216,11 @@ bool BrowserClient::JS_TABS_CREATE_WINDOW(CefRefPtr<CefBrowser> &browser, int32_
 	// The reply waits for the browser, so the caller can use the tab as soon as it hears back
 	if (funcId != 0)
 	{
-		options.onCreated = [browser, funcId](const std::string &err) {
+		options.onCreated = [browser, funcId, self = CefRefPtr<BrowserClient>(this), generation = m_rendererGeneration.load()](const std::string &err) {
+			// The replacement renderer reuses callback ids, so a reply meant for the old one must be dropped
+			if (self->m_rendererGeneration != generation)
+				return;
+
 			CefRefPtr<CefProcessMessage> msg = CefProcessMessage::Create("executeCallback");
 			CefRefPtr<CefListValue> execute_args = msg->GetArgumentList();
 			execute_args->SetInt(0, funcId);
@@ -344,9 +348,20 @@ bool BrowserClient::JS_TABS_HIDE_WINDOW(CefRefPtr<CefBrowser> &browser, int32_t 
 		return true;
 
 	// Set now so a read right after this call sees it; the widget's events keep it right afterwards
-	elementsPtr->hidden = true;
+	{
+		std::lock_guard<std::mutex> lock(elementsPtr->hiddenStateMutex);
+		++elementsPtr->pendingHiddenOperations;
+		elementsPtr->hidden = true;
+	}
 
-	QMetaObject::invokeMethod(qApp, [elementsPtr]() { elementsPtr->widget->hide(); }, Qt::QueuedConnection);
+	QMetaObject::invokeMethod(
+		qApp,
+		[elementsPtr]() {
+			elementsPtr->widget->hide();
+			std::lock_guard<std::mutex> lock(elementsPtr->hiddenStateMutex);
+			--elementsPtr->pendingHiddenOperations;
+		},
+		Qt::QueuedConnection);
 
 	return true;
 }
@@ -372,7 +387,11 @@ bool BrowserClient::JS_TABS_SHOW_WINDOW(CefRefPtr<CefBrowser> &browser, int32_t 
 	if (replyIfNotReady(elementsPtr, jsonOutput))
 		return true;
 
-	elementsPtr->hidden = false;
+	{
+		std::lock_guard<std::mutex> lock(elementsPtr->hiddenStateMutex);
+		++elementsPtr->pendingHiddenOperations;
+		elementsPtr->hidden = false;
+	}
 
 	QMetaObject::invokeMethod(
 		qApp,
@@ -385,6 +404,8 @@ bool BrowserClient::JS_TABS_SHOW_WINDOW(CefRefPtr<CefBrowser> &browser, int32_t 
 				::ShowWindow(hwnd, SW_RESTORE);
 
 			WindowsFunctions::ForceForegroundWindow(hwnd);
+			std::lock_guard<std::mutex> lock(elementsPtr->hiddenStateMutex);
+			--elementsPtr->pendingHiddenOperations;
 		},
 		Qt::QueuedConnection);
 

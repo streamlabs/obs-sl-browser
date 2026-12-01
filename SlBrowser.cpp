@@ -328,8 +328,10 @@ std::string SlBrowser::resolveTabIconPath(const std::string &path, std::wstring 
 	const fs::path raw = fs::u8path(path);
 	const std::wstring &native = raw.native();
 
-	// UNC and \\?\ device paths: Qt would open them, and an SMB share would be sent the user's NTLM credentials
-	if (native.rfind(L"\\\\", 0) == 0 || native.rfind(L"//", 0) == 0)
+	// UNC and \\?\ device paths in any separator mix: canonical() or Qt would contact an SMB share and send the user's NTLM credentials
+	const auto isSeparator = [](wchar_t c) { return c == L'\\' || c == L'/'; };
+
+	if (native.size() >= 2 && isSeparator(native[0]) && isSeparator(native[1]))
 		return err;
 
 	// A colon is only ever a drive designator; anywhere else it names an alternate data stream
