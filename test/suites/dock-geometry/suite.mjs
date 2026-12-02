@@ -10,10 +10,14 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { results, until } from "../../harness/suite.mjs";
+import { resizeWindow, windowList } from "../../harness/windows.mjs";
 
 const NAME = "slt-dock-geometry";
 const RIGHT = 2;
 const TOLERANCE = 6;
+const NARROW = 100;
+const WINDOW_WIDTH = 1024;
+const WINDOW_HEIGHT = 768;
 
 const near = (w, want) => Math.abs(w - want) <= TOLERANCE;
 
@@ -39,6 +43,13 @@ export default {
 			return width();
 		};
 
+		// The width once it has stopped changing.
+		const stableWidth = async () => {
+			let last = -1;
+			await until(async () => { const w = await width(); const same = w === last; last = w; return same; }, { timeoutMs: 10000, everyMs: 400 });
+			return last;
+		};
+
 		// What the Streamlabs page does to restore a dock; hidden first is how it finds a closed one.
 		const restore = async (w, h, { hidden }) => {
 			if (hidden) await ctx.cdp.call("dock_toggleDockVisibility", NAME, false);
@@ -47,33 +58,52 @@ export default {
 			await ctx.cdp.call("dock_toggleDockVisibility", NAME, true);
 		};
 
+		// A small main window on every machine, so the narrow case CI runs is the one run locally.
+		if (ctx.obs?.pid) {
+			const title = windowList(ctx.workDir, ctx.obs.pid).find((w) => w.title.startsWith("OBS "))?.title;
+			if (title) resizeWindow(ctx.workDir, title, WINDOW_WIDTH, WINDOW_HEIGHT, ctx.obs.pid);
+		}
+
 		await r.step("a dock is created and shown docked on the right", async () => {
 			const made = await ctx.cdp.call("dock_newBrowserDock", "Dock geometry", `${ctx.observer.origin}/_harness/inpage.js`, NAME);
 			if (made.error) return made.error;
-			await ctx.cdp.call("dock_setArea", NAME, RIGHT);
+			const placed = await ctx.cdp.call("dock_setArea", NAME, RIGHT);
+			if (placed.error) return placed.error;
 			await ctx.cdp.call("dock_toggleDockVisibility", NAME, true);
-			const d = await until(async () => { const x = await dock(); return x?.visible && x; }, { timeoutMs: 10000 });
-			if (!d) return "the dock never became visible";
-			if (d.floating) return "the dock is floating";
+			const d = await until(async () => { const x = await dock(); return x?.visible && !x.floating && x; }, { timeoutMs: 10000 });
+			if (!d) return (await dock())?.visible ? "the dock is floating" : "the dock never became visible";
 		});
 
-		await r.step("restoring a hidden narrow dock to 380px takes effect", async () => {
-			await restore(200, 0, { hidden: false });
-			r.info("width after narrowing", String(await settledWidth(200)));
-			await restore(380, (await dock()).height, { hidden: true });
-			const got = await settledWidth(380);
-			r.info("width after hidden restore", String(got));
+		// What a right-area dock may take beside the central widget depends on the window and the other docks, so targets come from the room measured below.
+		let hiddenTarget, visibleTarget;
+
+		await r.step("restoring a hidden narrow dock takes effect", async () => {
+			// How far this layout lets the dock grow: ask for far more than fits and see where it stops.
+			await restore(4000, 0, { hidden: false });
+			const most = await stableWidth();
+			r.info("widest the layout allows", String(most));
+			await restore(NARROW, 0, { hidden: false });
+			const narrow = await settledWidth(NARROW);
+			r.info("width after narrowing", String(narrow));
 			const win = await ctx.cdp.call("qt_getMainWindowGeometry");
 			const docks = (await ctx.cdp.call("dock_queryAll")).filter((d) => d.visible).map((d) => `${d.name}:${d.width}`);
 			r.info("main window / visible docks", `${win.width}x${win.height}; ${docks.join(" ")}`);
-			if (!near(got, 380)) return `expected ~380, got ${got}`;
+			// A hidden dock gets less room than a visible one, so its target is the nearer.
+			hiddenTarget = narrow + Math.round((most - narrow) * 0.25);
+			if (hiddenTarget - narrow <= 2 * TOLERANCE) return `the dock only grew to ${most} when asked for 4000, too little to tell ${hiddenTarget} from the narrowed ${narrow}`;
+			visibleTarget = narrow + Math.round((most - narrow) * 0.7);
+			await restore(hiddenTarget, (await dock()).height, { hidden: true });
+			const got = await settledWidth(hiddenTarget);
+			r.info("width after hidden restore", `${got} (asked ${hiddenTarget})`);
+			if (!near(got, hiddenTarget)) return `expected ~${hiddenTarget}, got ${got}`;
 		});
 
-		await r.step("restoring a visible dock to 330px takes effect", async () => {
-			await restore(330, (await dock()).height, { hidden: false });
-			const got = await settledWidth(330);
-			r.info("width after visible restore", String(got));
-			if (!near(got, 330)) return `expected ~330, got ${got}`;
+		await r.step("restoring a visible dock takes effect", async () => {
+			if (!visibleTarget) return "no target: the previous step did not get that far";
+			await restore(visibleTarget, (await dock()).height, { hidden: false });
+			const got = await settledWidth(visibleTarget);
+			r.info("width after visible restore", `${got} (asked ${visibleTarget})`);
+			if (!near(got, visibleTarget)) return `expected ~${visibleTarget}, got ${got}`;
 		});
 
 		if (!ctx.restart) {

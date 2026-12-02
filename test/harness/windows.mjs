@@ -11,7 +11,7 @@ import { writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 
 const SCRIPT = `
-param([string]$Action, [string]$Title, [int]$OwnerPid = 0)
+param([string]$Action, [string]$Title, [int]$OwnerPid = 0, [int]$Width = 0, [int]$Height = 0)
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @"
 using System;
@@ -28,6 +28,8 @@ public static class SltWindows {
 	[DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out Rect r);
 	[DllImport("user32.dll", SetLastError = true)] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr c);
 	[DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+	[DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
+	[DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int ht, uint flags);
 	[DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
 	[DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
 	public static List<KeyValuePair<long, string>> All() {
@@ -70,6 +72,17 @@ public static class SltWindows {
 		return sent;
 	}
 	public static bool Close(long h) { return PostMessage(new IntPtr(h), 0x0010, IntPtr.Zero, IntPtr.Zero); }
+	public static bool Resize(long h, int w, int ht) {
+		IntPtr previous = SetThreadDpiAwarenessContext(new IntPtr(-4));
+		if (previous == IntPtr.Zero) throw new Exception("cannot set per-monitor DPI awareness: " + Marshal.GetLastWin32Error());
+		try {
+			ShowWindow(new IntPtr(h), 9); // SW_RESTORE, in case it is maximized
+			return SetWindowPos(new IntPtr(h), IntPtr.Zero, 0, 0, w, ht, 0x0004 | 0x0010); // SWP_NOZORDER | SWP_NOACTIVATE
+		} finally {
+			if (SetThreadDpiAwarenessContext(previous) == IntPtr.Zero)
+				throw new Exception("cannot restore DPI awareness: " + Marshal.GetLastWin32Error());
+		}
+	}
 }
 "@
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
@@ -89,6 +102,10 @@ if ($Action -eq 'close') {
 	$hit = $all | Where-Object { $_.Value -eq $Title -and (Test-Owned $_.Key) } | Select-Object -First 1
 	if ($hit) { [void][SltWindows]::Close($hit.Key) }
 	ConvertTo-Json -Compress -InputObject @{ closed = [bool]$hit }
+} elseif ($Action -eq 'resize') {
+	$hit = $all | Where-Object { $_.Value -eq $Title -and (Test-Owned $_.Key) } | Select-Object -First 1
+	$done = $hit -and [SltWindows]::Resize($hit.Key, $Width, $Height)
+	ConvertTo-Json -Compress -InputObject @{ resized = [bool]$done }
 } elseif ($Action -eq 'tray-click') {
 	$hit = $all | Where-Object { $_.Value -eq $Title -and [SltWindows]::OwnerOf($_.Key) -eq $OwnerPid } | Select-Object -First 1
 	if ($hit) { [void][SltWindows]::TrayClick($hit.Key) }
@@ -149,6 +166,11 @@ export function closeWindow(workDir, title, pid = 0) {
 /** {found, visible, minimized} for the first window with exactly this title, of this process or its children if a pid is given. Hidden windows are found too. */
 export function windowState(workDir, title, pid = 0) {
 	return run(workDir, ["state", title, String(pid)]);
+}
+
+/** Sets the outer size, in physical pixels, of the first window with exactly this title, of this process or its children if a pid is given. True if there was one. */
+export function resizeWindow(workDir, title, width, height, pid = 0) {
+	return run(workDir, ["resize", title, String(pid), String(width), String(height)]).resized;
 }
 
 /** Clicks the tray icon of the process with this pid, which obs answers by showing or hiding its window. True if it has one. */
