@@ -842,7 +842,7 @@ void PluginJsHandler::JS_DOCK_RESIZE(const Json &params, std::string &out_jsonRe
 
 	std::string objectName = param2Value.string_value();
 	int width = param3Value.int_value();
-	int height = param3Value.int_value();
+	int height = param4Value.int_value();
 
 	// An error for now, if we succeed this is overwritten
 	out_jsonReturn = Json(Json::object({{"error", "Did not find dock with objectName: " + objectName}})).dump();
@@ -855,7 +855,7 @@ void PluginJsHandler::JS_DOCK_RESIZE(const Json &params, std::string &out_jsonRe
 
 			if (auto dock = findDock(objectName))
 			{
-				dock->resize(width, height);
+				SlDockEventFilter::requestSize(dock, width, height);
 				out_jsonReturn = Json(Json::object{{"status", "success"}}).dump();
 			}
 		},

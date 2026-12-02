@@ -10,6 +10,8 @@ import { spawn, execFileSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { createServer } from "node:net";
 
+import { windowList, closeWindow } from "./windows.mjs";
+
 /** Blocks the thread. Needed in teardown, which runs from signal handlers and cannot await. */
 export const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -165,4 +167,24 @@ export async function launchObs({ exe, pageUrl, collection, port, timeoutMs = 12
 	throw new Error(
 		`OBS did not open port ${port} within ${timeoutMs / 1000}s. ` +
 		`It may be sitting on a dialog; start it by hand once, then retry.`);
+}
+
+/**
+ * Close OBS the way a user does: post WM_CLOSE to its main window and wait for it to exit,
+ * so it saves its config on the way out. stop() ends up in the same place but gives up
+ * after six seconds and kills it.
+ */
+export async function closeObsLikeUser(obs, { workDir, timeoutMs = 60000 }) {
+	const pid = obs.pid;
+	const main = windowList(workDir, pid).find((w) => w.title.startsWith("OBS "));
+	if (!main) throw new Error("OBS has no main window to close");
+	closeWindow(workDir, main.title, pid);
+
+	const deadline = Date.now() + timeoutMs;
+	while (alive(pid) && Date.now() < deadline) await sleep(250);
+	if (alive(pid)) {
+		obs.stop();
+		throw new Error(`OBS did not exit within ${timeoutMs / 1000}s of its window being closed`);
+	}
+	obs.pid = null;
 }

@@ -20,7 +20,7 @@ import { readdirSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, join, resolve } from "node:path";
 
-import { resolveObsExe, rundirOf, launchObs, assertObsExe, devtoolsUp, freePort, sleep } from "./harness/obs.mjs";
+import { resolveObsExe, rundirOf, launchObs, closeObsLikeUser, assertObsExe, devtoolsUp, freePort, sleep } from "./harness/obs.mjs";
 import { seedProfile, latestLog } from "./harness/profile.mjs";
 import { Cdp, waitForPage } from "./harness/cdp.mjs";
 import { startServer } from "./harness/observer.mjs";
@@ -130,7 +130,7 @@ async function runSuite(name) {
 
 	const workDir = join(WORK, name);
 	let server, cdp, obs;
-	let PORT;
+	let PORT, pageUrl, collectionName;
 	const run = { suite: name, results: [], ms: 0 };
 
 	// Importing the suite and preparing its scratch directory are inside the boundary too:
@@ -147,7 +147,7 @@ async function runSuite(name) {
 		mkdirSync(workDir, { recursive: true });
 
 		server = await startServer({ dir: suite.dir, port: Number(opt("--observer-port", "0")) });
-		const pageUrl = server.pageUrl(suite.page);
+		pageUrl = server.pageUrl(suite.page);
 
 		if (has("--no-launch")) {
 			if (!(await devtoolsUp(PORT))) {
@@ -170,12 +170,12 @@ async function runSuite(name) {
 					`something is already listening on DevTools port ${PORT}, so a new OBS could not be ` +
 					`told apart from it. Close that OBS, or pass --no-launch to run against it.`);
 			}
-			const { collectionName } = seedProfile({
+			({ collectionName } = seedProfile({
 				rundir: rundirOf(exe),
 				collection: suite.collection ? join(suite.dir, suite.collection) : null,
 				replace: { BASE_URL: server.origin },
 				force: has("--force"),
-			});
+			}));
 			obs = await launchObs({
 				exe, pageUrl, collection: collectionName, port: PORT, say,
 				onSpawn: (handle) => { current = handle; },
@@ -192,6 +192,26 @@ async function runSuite(name) {
 		}
 
 		const ctx = { cdp, observer: server, obs, dir: suite.dir, workDir, say };
+		if (obs) {
+			// Closes OBS like a user and starts it again on the same profile, unseeded, then
+			// replaces ctx.cdp and ctx.obs with the new instance's. afterClose runs while OBS is down.
+			ctx.restart = async ({ afterClose } = {}) => {
+				cdp.close();
+				await closeObsLikeUser(obs, { workDir });
+				afterClose?.();
+				for (let i = 0; i < 40 && (await devtoolsUp(PORT)); i++) await sleep(250);
+				obs = await launchObs({
+					exe, pageUrl, collection: collectionName, port: PORT, say,
+					onSpawn: (handle) => { current = handle; },
+				});
+				const page = await waitForPage(PORT, pageUrl);
+				cdp = await Cdp.connect(page.webSocketDebuggerUrl);
+				await cdp.prepare({ expectUrl: pageUrl });
+				ctx.obs = obs;
+				ctx.cdp = cdp;
+			};
+			ctx.configDir = join(rundirOf(exe), "config", "obs-studio");
+		}
 		const timeout = new Promise((_, rej) =>
 			setTimeout(() => rej(new Error(`suite exceeded its ${suite.timeoutMs / 1000}s budget`)), suite.timeoutMs));
 

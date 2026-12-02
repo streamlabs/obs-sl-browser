@@ -11,6 +11,10 @@ public:
 		m_parent(parent)
 	{}
 
+	// A docked QDockWidget ignores resize(), and QMainWindow::resizeDocks skips hidden docks,
+	// so a size requested while hidden is kept on the dock and applied once it is shown.
+	static void requestSize(QDockWidget *dock, int width, int height);
+
 protected:
 	bool eventFilter(QObject *obj, QEvent *event) override;
 
