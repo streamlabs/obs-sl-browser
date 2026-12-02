@@ -207,12 +207,12 @@ export default {
 			if (!clickTrayIcon(workDir, obs.pid)) return "obs has no tray icon";
 
 			try {
-				if (!(await until(() => windowState(workDir, main).visible, { timeoutMs: 5000, everyMs: 100 }))) return "obs's window did not become visible";
+				if (!(await until(() => windowState(workDir, main, obs?.pid).visible, { timeoutMs: 5000, everyMs: 100 }))) return "obs's window did not become visible";
 
 				return await stopRecording();
 			} finally {
 				clickTrayIcon(workDir, obs.pid);
-				await until(() => !windowState(workDir, main).visible, { timeoutMs: 5000, everyMs: 100 });
+				await until(() => !windowState(workDir, main, obs?.pid).visible, { timeoutMs: 5000, everyMs: 100 });
 			}
 		});
 

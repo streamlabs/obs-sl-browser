@@ -72,7 +72,7 @@ export default {
 	// Called through slabsTab on purpose, to prove a tab cannot reach it.
 	expectMissing: ["tabs_destroyWindow"],
 
-	async run({ cdp, observer, port, workDir }) {
+	async run({ cdp, obs, observer, port, workDir }) {
 		const r = results();
 
 		const created = new Set();
@@ -146,7 +146,7 @@ export default {
 			await r.step("main starts with a correctly sized viewport", async () => {
 				const near = (value, expected) => Math.abs(value - expected) <= 24;
 				const initial = await cdp.evaluate("window.__initialViewport");
-				const native = clientSize(workDir, "Streamlabs");
+				const native = clientSize(workDir, "Streamlabs", obs?.pid);
 				const dpr = await cdp.evaluate("window.devicePixelRatio");
 				const expected = { w: native.width / dpr, h: native.height / dpr };
 				if (!initial || !near(initial.w, expected.w) || !near(initial.h, expected.h))
@@ -175,7 +175,7 @@ export default {
 				if (!urls) return `no CDP target for the tab, saw ${(await pageUrls()).join(", ")}`;
 				const size = loads(101).at(-1)?.data;
 				const initial = size?.initialViewport;
-				const native = clientSize(workDir, "T101");
+				const native = clientSize(workDir, "T101", obs?.pid);
 				const near = (value, expected) => Math.abs(value - expected) <= 24;
 				if (!initial || !near(initial.w, native.width / initial.dpr) || !near(initial.h, native.height / initial.dpr))
 					return `tab first document started at ${initial?.w}x${initial?.h}, native client is ${native.width}x${native.height} at DPR ${initial?.dpr}`;
@@ -574,7 +574,7 @@ export default {
 				const title = "Renamed ✓";
 				const res = await cdp.call("tabs_setTitle", 101, title);
 				if (isError(res) || res.__timeout) return JSON.stringify(res);
-				const seen = await until(async () => windowTitles(workDir).includes(title), { timeoutMs: 10000, everyMs: 500 });
+				const seen = await until(async () => windowTitles(workDir, obs?.pid).includes(title), { timeoutMs: 10000, everyMs: 500 });
 				if (!seen) return `no window titled "${title}"`;
 				if (!isError(await cdp.call("tabs_setTitle", 999, "x"))) return "an unknown uid did not error";
 			});
@@ -877,7 +877,7 @@ export default {
 				if (isError(res)) return res.error;
 				const before = (await cdp.inbox()).length;
 
-				if (!closeWindow(workDir, title)) return `no window titled "${title}" to close`;
+				if (!closeWindow(workDir, title, obs?.pid)) return `no window titled "${title}" to close`;
 
 				const told = await until(async () => (await cdp.inbox()).slice(before).some((m) => m[0] === TAB_CLOSED && m[1] === 103), { timeoutMs: 15000, everyMs: 250 });
 				if (!told) return `main was not told, inbox tail ${JSON.stringify((await cdp.inbox()).slice(before))}`;
@@ -902,7 +902,7 @@ export default {
 				await t.evaluate("window.onunload = () => {}; setTimeout(() => { const end = Date.now() + 3000; while (Date.now() < end); }, 0); 1");
 				const before = (await cdp.inbox()).length;
 
-				if (!closeWindow(workDir, title)) return `no window titled "${title}" to close`;
+				if (!closeWindow(workDir, title, obs?.pid)) return `no window titled "${title}" to close`;
 				const told = await until(async () => (await cdp.inbox()).slice(before).some((m) => m[0] === TAB_CLOSED && m[1] === 105), { timeoutMs: 15000, everyMs: 250 });
 				if (!told) return "main was not told";
 				created.delete(105);
@@ -917,7 +917,7 @@ export default {
 
 				// A close that reached the main window would hide it, or take it away.
 				if ((await cdp.call("tabs_getIsWindowHidden", 0)).result !== false) return "main was hidden by the tab's close";
-				if (!windowTitles(workDir).includes("Streamlabs")) return "the main window is gone";
+				if (!windowTitles(workDir, obs?.pid).includes("Streamlabs")) return "the main window is gone";
 				const v = await cdp.call("sl_getVersionInfo");
 				if (v.__timeout || v.__missing) return "main stopped answering";
 
@@ -933,7 +933,7 @@ export default {
 					const res = await createTab(106, title, `&wm=${i}`);
 					if (isError(res)) return `round ${i}: ${res.error}`;
 					const before = (await cdp.inbox()).length;
-					if (!closeWindow(workDir, title)) return `round ${i}: no window titled "${title}" to close`;
+					if (!closeWindow(workDir, title, obs?.pid)) return `round ${i}: no window titled "${title}" to close`;
 					const told = await until(async () => (await cdp.inbox()).slice(before).some((m) => m[0] === TAB_CLOSED && m[1] === 106), { timeoutMs: 15000, everyMs: 100 });
 					created.delete(106);
 					if (!told) return `round ${i}: main was not told`;
@@ -954,7 +954,7 @@ export default {
 
 				await settle(SETTLE_MS);
 				if ((await pageUrls()).some((u) => u.includes("tab.html?uid=107"))) return "a browser for the destroyed tab exists";
-				if (windowTitles(workDir).includes(title)) return "the window is still there";
+				if (windowTitles(workDir, obs?.pid).includes(title)) return "the window is still there";
 				if ((await queryAll()).some((t) => t.uid === 107)) return "tabs_queryAll still lists 107";
 				if ((await cdp.inbox()).slice(before).some((m) => m[0] === TAB_CLOSED)) return "main was told a tab closed";
 
@@ -978,7 +978,7 @@ export default {
 			}, { timeoutMs, everyMs: 200 });
 			const noOrphan = async (uid, title) => {
 				if ((await pageUrls()).some((u) => u.includes(`tab.html?uid=${uid}`))) return "a browser for the tab exists";
-				if (windowTitles(workDir).includes(title)) return "the tab's window is still there";
+				if (windowTitles(workDir, obs?.pid).includes(title)) return "the tab's window is still there";
 				if ((await queryAll()).some((t) => t.uid === uid)) return `tabs_queryAll still lists ${uid}`;
 				return "";
 			};
@@ -1001,8 +1001,8 @@ export default {
 				const title = "SLT-init-wmclose-109";
 				const before = (await cdp.inbox()).length;
 				await startCreate(109, title, delayKey("b"));
-				if (!(await until(async () => windowTitles(workDir).includes(title) || null, { timeoutMs: 10000, everyMs: 200 }))) return "the window never appeared";
-				if (!closeWindow(workDir, title)) return `no window titled "${title}" to close`;
+				if (!(await until(async () => windowTitles(workDir, obs?.pid).includes(title) || null, { timeoutMs: 10000, everyMs: 200 }))) return "the window never appeared";
+				if (!closeWindow(workDir, title, obs?.pid)) return `no window titled "${title}" to close`;
 				const p = await reply(109, 10000);
 				if (!p) return "the create was never answered";
 				if (p.res.error !== CLOSED_BEFORE_CREATED) return `create: ${JSON.stringify(p.res)}`;
@@ -1132,7 +1132,7 @@ export default {
 				if (isError(res)) return res.error;
 				const before = (await cdp.inbox()).length;
 
-				if (!closeWindow(workDir, title)) return `no window titled "${title}" to close`;
+				if (!closeWindow(workDir, title, obs?.pid)) return `no window titled "${title}" to close`;
 
 				const hidden = await until(async () => (await cdp.call("tabs_getIsWindowHidden", 130)).result === true, { timeoutMs: 10000, everyMs: 250 });
 				if (!hidden) return "the tab was not hidden";
@@ -1140,12 +1140,12 @@ export default {
 				const told = (await cdp.inbox()).slice(before).filter((m) => m[1] === 130);
 				if (told.length) return `main was told: ${JSON.stringify(told)}`;
 				if (!(await queryAll()).some((t) => t.uid === 130)) return "the tab is no longer listed";
-				if (!windowTitles(workDir).includes(title)) return "the window is gone";
+				if (!windowTitles(workDir, obs?.pid).includes(title)) return "the window is gone";
 
 				// Still a working tab: it can be shown again and closed again without being destroyed.
 				if (isError(await cdp.call("tabs_showWindow", 130))) return "show errored";
 				if ((await cdp.call("tabs_getIsWindowHidden", 130)).result !== false) return "show did not unhide it";
-				if (!closeWindow(workDir, title)) return "the second close found no window";
+				if (!closeWindow(workDir, title, obs?.pid)) return "the second close found no window";
 				const again = await until(async () => (await cdp.call("tabs_getIsWindowHidden", 130)).result === true, { timeoutMs: 10000, everyMs: 250 });
 				if (!again) return "the second close did not hide it";
 
@@ -1159,7 +1159,7 @@ export default {
 				if (isError(res)) return res.error;
 				const before = (await cdp.inbox()).length;
 
-				if (!closeWindow(workDir, title)) return `no window titled "${title}" to close`;
+				if (!closeWindow(workDir, title, obs?.pid)) return `no window titled "${title}" to close`;
 				const told = await until(async () => (await cdp.inbox()).slice(before).some((m) => m[0] === TAB_CLOSED && m[1] === 131), { timeoutMs: 15000, everyMs: 250 });
 				if (!told) return "main was not told";
 				created.delete(131);
@@ -1174,24 +1174,24 @@ export default {
 				const res = await createTab(135, title, "", ["", "window.__slInit = (window.__slInit || 0) + 1;", false, "", true]);
 				if (isError(res)) return res.error;
 
-				const hiddenState = windowState(workDir, title);
+				const hiddenState = windowState(workDir, title, obs?.pid);
 				if (!hiddenState.found) return `no window titled "${title}"`;
 				if (hiddenState.visible || hiddenState.minimized) return `the window was shown: ${JSON.stringify(hiddenState)}`;
 				if ((await cdp.call("tabs_getIsWindowHidden", 135)).result !== true) return "tabs_getIsWindowHidden is not true";
 				if (loads(135).at(-1)?.data?.init !== 1) return `the hidden page's initScript count is ${loads(135).at(-1)?.data?.init}`;
 
 				if (isError(await cdp.call("tabs_showWindow", 135))) return "show errored";
-				const shown = await until(async () => windowState(workDir, title).visible, { timeoutMs: 10000, everyMs: 250 });
+				const shown = await until(async () => windowState(workDir, title, obs?.pid).visible, { timeoutMs: 10000, everyMs: 250 });
 				if (!shown) return "tabs_showWindow did not show it";
-				if (windowState(workDir, title).minimized) return "it was shown minimized";
+				if (windowState(workDir, title, obs?.pid).minimized) return "it was shown minimized";
 				if ((await cdp.call("tabs_getIsWindowHidden", 135)).result !== false) return "tabs_getIsWindowHidden is still true";
 
 				const sized = await until(async () => {
-					const native = clientSize(workDir, title);
+					const native = clientSize(workDir, title, obs?.pid);
 					const s = lastState(135);
 					return native.width >= 320 && s && Math.abs(s.innerWidth * s.dpr - native.width) <= 24 ? { native, s } : null;
 				}, { timeoutMs: 10000, everyMs: 250 });
-				if (!sized) return `the page does not fill the shown window: native ${JSON.stringify(clientSize(workDir, title))}, page ${JSON.stringify(lastState(135))}`;
+				if (!sized) return `the page does not fill the shown window: native ${JSON.stringify(clientSize(workDir, title, obs?.pid))}, page ${JSON.stringify(lastState(135))}`;
 
 				if (isError(await cdp.call("tabs_destroyWindow", 135))) return "destroy errored";
 				created.delete(135);
@@ -1201,7 +1201,7 @@ export default {
 				const title = "SLT-start-shown-136";
 				const res = await createTab(136, title, "", ["", "", false, "", false]);
 				if (isError(res)) return res.error;
-				const state = windowState(workDir, title);
+				const state = windowState(workDir, title, obs?.pid);
 				if (!state.visible || state.minimized) return `the window is not shown normally: ${JSON.stringify(state)}`;
 				if (isError(await cdp.call("tabs_destroyWindow", 136))) return "destroy errored";
 				created.delete(136);
@@ -1416,7 +1416,7 @@ export default {
 				await settle(SETTLE_MS);
 
 				if ((await cdp.call("tabs_getIsWindowHidden", 0)).result !== false) return "main was hidden by window.close()";
-				if (!windowTitles(workDir).includes("Streamlabs")) return "the main window is gone";
+				if (!windowTitles(workDir, obs?.pid).includes("Streamlabs")) return "the main window is gone";
 				const s = await cdp.evaluate("({g: typeof window.slabsGlobal, href: location.href})");
 				if (s.g !== "object") return `slabsGlobal is ${s.g} after window.close()`;
 				const v = await cdp.call("sl_getVersionInfo");
@@ -1441,7 +1441,7 @@ export default {
 				t.close();
 				tabCdp.delete(153);
 				const gone = await until(async () =>
-					!(await pageUrls()).some((u) => u.includes("tab.html?uid=153")) && !windowTitles(workDir).includes(title),
+					!(await pageUrls()).some((u) => u.includes("tab.html?uid=153")) && !windowTitles(workDir, obs?.pid).includes(title),
 					{ timeoutMs: 15000, everyMs: 250 });
 				if (!gone) {
 					if ((await pageUrls()).some((u) => u.includes("tab.html?uid=153"))) return "the tab's browser is still there";
