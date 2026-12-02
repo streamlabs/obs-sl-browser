@@ -131,6 +131,7 @@ async function runSuite(name) {
 	const workDir = join(WORK, name);
 	let server, cdp, obs;
 	let PORT, pageUrl, collectionName;
+	let tornDown = false; // set on timeout and in cleanup; after that nothing may start another OBS
 	const run = { suite: name, results: [], ms: 0 };
 
 	// Importing the suite and preparing its scratch directory are inside the boundary too:
@@ -200,10 +201,15 @@ async function runSuite(name) {
 				await closeObsLikeUser(obs, { workDir });
 				afterClose?.();
 				for (let i = 0; i < 40 && (await devtoolsUp(PORT)); i++) await sleep(250);
+				if (tornDown) throw new Error("the suite was torn down before OBS could restart");
 				obs = await launchObs({
 					exe, pageUrl, collection: collectionName, port: PORT, say,
 					onSpawn: (handle) => { current = handle; },
 				});
+				if (tornDown) {
+					obs.stop();
+					throw new Error("the suite was torn down while OBS restarted");
+				}
 				const page = await waitForPage(PORT, pageUrl);
 				cdp = await Cdp.connect(page.webSocketDebuggerUrl);
 				await cdp.prepare({ expectUrl: pageUrl });
@@ -213,7 +219,10 @@ async function runSuite(name) {
 			ctx.configDir = join(rundirOf(exe), "config", "obs-studio");
 		}
 		const timeout = new Promise((_, rej) =>
-			setTimeout(() => rej(new Error(`suite exceeded its ${suite.timeoutMs / 1000}s budget`)), suite.timeoutMs));
+			setTimeout(() => {
+				tornDown = true;
+				rej(new Error(`suite exceeded its ${suite.timeoutMs / 1000}s budget`));
+			}, suite.timeoutMs));
 
 		// Enforced rather than coerced. `|| []` turned a suite that returned nothing into a
 		// green run with no tests in it; a truthy non-array reached the reporting code and
@@ -226,11 +235,13 @@ async function runSuite(name) {
 	} catch (e) {
 		run.error = String(e?.message || e);
 	} finally {
+		tornDown = true;
 		cdp?.close();
 		try { server?.dump(join(workDir, "events.json")); } catch { /* nothing worth failing over */ }
 		await server?.close();
-		if (!keepOpen && obs) {
-			obs.stop();
+		if (!keepOpen && (obs || current)) {
+			obs?.stop();
+			current?.stop();
 			// Wait for the port to actually free before the next suite's guard looks at it:
 			// the CEF child processes can outlive the taskkill by a moment and keep the port bound.
 			for (let i = 0; i < 40 && (await devtoolsUp(PORT)); i++) await sleep(250);
