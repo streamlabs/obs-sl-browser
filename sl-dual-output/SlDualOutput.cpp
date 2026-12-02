@@ -29,6 +29,8 @@ void SlDualOutput::initialize()
 
 void SlDualOutput::shutdown() {}
 
+void SlDualOutput::setAvailabilityCallback(std::function<void(bool, const std::string &)>) {}
+
 bool SlDualOutput::available() const
 {
 	return false;
@@ -143,6 +145,17 @@ void SlDualOutput::shutdown()
 
 	m_controller->shutdown();
 	m_controller.reset();
+}
+
+void SlDualOutput::setAvailabilityCallback(std::function<void(bool, const std::string &)> callback)
+{
+	m_availabilityCallback = std::move(callback);
+}
+
+void SlDualOutput::notifyAvailability(bool available, const std::string &error)
+{
+	if (m_availabilityCallback)
+		m_availabilityCallback(available, error);
 }
 
 /**

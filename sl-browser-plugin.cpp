@@ -377,6 +377,7 @@ void obs_module_post_load(void)
 	window->menuBar()->addAction(action);
 	
 	// Dual Output WIP
+	SlDualOutput::instance().setAvailabilityCallback([](bool available, const std::string &error) { ObsEvents::instance().dualOutputAvailabilityChanged(available, error); });
 	SlDualOutput::instance().initialize();
 }
 

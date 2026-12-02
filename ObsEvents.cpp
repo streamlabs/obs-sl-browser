@@ -390,6 +390,16 @@ void ObsEvents::setOutputState(const char *output, const char *state)
 	push(Json(Json::object({{"event", "outputStateChanged"}, {"output", output}, {"state", state}, {"time", time}})).dump());
 }
 
+void ObsEvents::dualOutputAvailabilityChanged(bool available, const std::string &error)
+{
+	Json::object event{{"event", "dualOutputAvailabilityChanged"}, {"available", available}};
+
+	if (!error.empty())
+		event["error"] = error;
+
+	push(Json(event).dump());
+}
+
 /*static*/
 void ObsEvents::onOutputStarting(void *data, calldata_t *)
 {
