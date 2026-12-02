@@ -454,7 +454,8 @@ public:
 			{"obs_create_scene", JS_CREATE_SCENE},
 
 			// .(@function(arg1), @sceneName, @sourceName, @canvas)
-			//	Peforms literally obs_scene_add(sceneName, sourceName)
+			//	Peforms literally obs_scene_add(sceneName, sourceName). A source already in the scene is refused
+			//		Example arg1 = { "item": { "id": 1, "sourceName": ".", "sourceUuid": ".", ... } }, the new item as obs_scene_get_items lists it
 			{"obs_scene_add", JS_SCENE_ADD},
 
 			// .(@function(arg1), @sceneName, @canvas)
@@ -462,6 +463,7 @@ public:
 			{"obs_scene_get_sources", JS_SCENE_GET_SOURCES},
 
 			// .(@function(arg1), @sceneName)
+			//	This, obs_sceneitem_remove and obs_sceneitem_update address main-canvas scenes and groups only
 			//	Every item of the scene, with the id obs_sceneitem_remove and obs_sceneitem_update take. A group's items are in its 'children'
 			//	Item ids are local to their containing scene or group. For a child, pass its group's sourceName to remove or update, not the scene name used for this listing
 			//		Example arg1 = { "items": [{ "id": 1, "sourceName": ".", "sourceUuid": ".", "sourceId": ".", "visible": true, "locked": false, "pos": { "x": 0.0, "y": 0.0 }, "scale": { "x": 1.0, "y": 1.0 }, "rot": 0.0, "crop": { "left": 0, "top": 0, "right": 0, "bottom": 0 }, "isGroup": false, "children": [] }] }
@@ -786,6 +788,7 @@ public:
 			*	trailing, optional @canvas argument - "" or omitted means the main canvas, "vertical" means this one.
 			*	An unrecognised value resolves nothing rather than falling back to main, so a typo cannot silently
 			*	edit the wrong canvas. Scene names may repeat across canvases without colliding.
+			*	Vertical scenes are independent of main scenes: nothing pairs or mirrors them.
 			*
 			* The canvas is detached while a scene collection loads or switches, and dual output calls answer
 			*	{ "error": "Dual output unavailable" } during that window. Gate setup on dualoutput_getState().available.
@@ -975,6 +978,7 @@ public:
 			//		Registering again replaces the previous function. Only the main frame of a page can register
 			//		Nothing is sent before obs has finished loading, nor while a scene collection is switching. A switch ends with one sceneCollectionChanged, after which the page should re-read what it needs
 			//		Events arrive in order, and one that cannot be delivered is dropped
+			//		Scene and sceneItem events cover the main canvas only, none arrive for the vertical canvas
 			//		Sources and scenes carry a name, which changes on rename, and a uuid, which does not. Private sources (transitions, audio monitors, ...) produce no events
 			//			sourceCreated { "event", "name", "uuid", "id", "isGroup" }
 			//			sourceRemoved { "event", "name", "uuid", "id" }

@@ -1904,6 +1904,8 @@ void PluginJsHandler::JS_SET_CURRENT_SCENE(const json11::Json &params, std::stri
 		Qt::BlockingQueuedConnection);
 }
 
+static Json sceneItemToJson(obs_sceneitem_t *item);
+
 void PluginJsHandler::JS_SCENE_ADD(const json11::Json& params, std::string& out_jsonReturn)
 {
 	const auto &param2Value = params["param2"];
@@ -1948,6 +1950,8 @@ void PluginJsHandler::JS_SCENE_ADD(const json11::Json& params, std::string& out_
 				saveVerticalEdit(canvas_name);
 				if (!scene_item)
 					out_jsonReturn = Json(Json::object({{"error", "Failed to add source to scene"}})).dump();
+				else
+					out_jsonReturn = Json(Json::object({{"item", sceneItemToJson(scene_item)}})).dump();
 			}
 		},
 		Qt::BlockingQueuedConnection);
@@ -4224,8 +4228,6 @@ void PluginJsHandler::JS_SCENE_GET_SOURCES(const json11::Json &params, std::stri
 		},
 		Qt::BlockingQueuedConnection);
 }
-
-static Json sceneItemToJson(obs_sceneitem_t *item);
 
 static bool collectSceneItem(obs_scene_t *, obs_sceneitem_t *item, void *param)
 {
