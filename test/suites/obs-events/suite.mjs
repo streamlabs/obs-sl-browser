@@ -669,6 +669,12 @@ export default {
 			if (why) return why;
 		});
 
+		await r.step("an item changed inside a main-canvas group is one sceneItemUpdated", async () => {
+			const why = await happens(() => cdp.call("obs_sceneitem_update", "EvGGroup", 1, JSON.stringify({ visible: false })), { sceneItemUpdated: 1 });
+			if (why) return why;
+		});
+
+		// Reloading connects every group, including EvVGroup on the vertical canvas, which has to stay silent
 		await r.step("a scene collection switch is one sceneCollectionChanged and nothing per source", async () => {
 			const original = (await cdp.call("obs_get_current_scene_collection")).name;
 

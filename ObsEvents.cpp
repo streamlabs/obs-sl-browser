@@ -129,6 +129,15 @@ bool isContainer(obs_source_t *source)
 	return obs_source_is_scene(source) || obs_source_is_group(source);
 }
 
+// Other canvases make no events; a group of one is still listed by obs_enum_sources
+bool onMainCanvas(obs_source_t *source)
+{
+	OBSCanvasAutoRelease canvas = obs_source_get_canvas(source);
+	OBSCanvasAutoRelease main = obs_get_main_canvas();
+
+	return !canvas || canvas == main;
+}
+
 // Names an item among all scenes: scene uuid, then item id
 std::string itemKey(calldata_t *params)
 {
@@ -615,7 +624,7 @@ void ObsEvents::unregisterAllAppHotkeys()
 void ObsEvents::connectScenes()
 {
 	auto connect = [](void *data, obs_source_t *source) {
-		if (!isContainer(source))
+		if (!isContainer(source) || !onMainCanvas(source))
 			return true;
 
 		static_cast<ObsEvents *>(data)->connectScene(source);
