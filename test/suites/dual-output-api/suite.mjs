@@ -32,7 +32,7 @@
  */
 
 import { join } from "node:path";
-import { results } from "../../harness/suite.mjs";
+import { results, until } from "../../harness/suite.mjs";
 
 export default {
 	name: "dual-output-api",
@@ -42,6 +42,13 @@ export default {
 
 	async run({ cdp, dir, say }) {
 		const r = results();
+
+		// The page can connect before the collection, and with it the vertical canvas, has loaded
+		const ready = async () => (await cdp.call("dualoutput_getState"))?.available === true && (await cdp.call("obs_enum_scenes"))?.length > 0;
+		if (!(await until(ready, { timeoutMs: 30000, everyMs: 250 }))) {
+			r.fail("the scene collection and vertical canvas loaded", `not ready after 30 s: ${JSON.stringify(await cdp.call("dualoutput_getState")).slice(0, 200)}`);
+			return r.list;
+		}
 
 		await cdp.inject(join(dir, "tests.js"));
 		if ((await cdp.evaluate("typeof globalThis.__slDualTests")) !== "object") {

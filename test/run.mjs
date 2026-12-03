@@ -20,7 +20,7 @@ import { readdirSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, join, resolve } from "node:path";
 
-import { resolveObsExe, rundirOf, launchObs, closeObsLikeUser, assertObsExe, devtoolsUp, freePort, sleep } from "./harness/obs.mjs";
+import { resolveObsExe, rundirOf, launchObs, closeObsLikeUser, reapStaleObs, assertObsExe, devtoolsUp, freePort, sleep } from "./harness/obs.mjs";
 import { seedProfile, latestLog } from "./harness/profile.mjs";
 import { Cdp, waitForPage } from "./harness/cdp.mjs";
 import { startServer } from "./harness/observer.mjs";
@@ -31,6 +31,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, "..");
 const SUITES_DIR = join(HERE, "suites");
 const WORK = join(HERE, ".work");
+const PID_FILE = join(WORK, "obs.pid");
 
 const TAKES_VALUE = new Set(["--obs", "--config", "--observer-port", "--devtools-port", "--junit"]);
 
@@ -164,6 +165,7 @@ async function runSuite(name) {
 		} else {
 			// Before seedProfile, which derives a rundir from this path and writes into it.
 			assertObsExe(exe);
+			reapStaleObs({ pidFile: PID_FILE, exe, say });
 			// --multi means a second OBS would start happily, but only one process can hold
 			// the DevTools port - so we would attach to the wrong one and report its answers.
 			if (await devtoolsUp(PORT)) {
@@ -178,7 +180,7 @@ async function runSuite(name) {
 				force: has("--force"),
 			}));
 			obs = await launchObs({
-				exe, pageUrl, collection: collectionName, port: PORT, say,
+				exe, pageUrl, collection: collectionName, port: PORT, say, pidFile: PID_FILE,
 				onSpawn: (handle) => { current = handle; },
 			});
 		}
@@ -203,7 +205,7 @@ async function runSuite(name) {
 				for (let i = 0; i < 40 && (await devtoolsUp(PORT)); i++) await sleep(250);
 				if (tornDown) throw new Error("the suite was torn down before OBS could restart");
 				obs = await launchObs({
-					exe, pageUrl, collection: collectionName, port: PORT, say,
+					exe, pageUrl, collection: collectionName, port: PORT, say, pidFile: PID_FILE,
 					onSpawn: (handle) => { current = handle; },
 				});
 				if (tornDown) {
@@ -246,6 +248,7 @@ async function runSuite(name) {
 			// the CEF child processes can outlive the taskkill by a moment and keep the port bound.
 			for (let i = 0; i < 40 && (await devtoolsUp(PORT)); i++) await sleep(250);
 		}
+		if (keepOpen) obs?.release();
 		current = null;
 
 		// The OBS log is the first thing anyone wants when a run goes wrong.

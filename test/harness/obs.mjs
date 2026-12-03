@@ -5,9 +5,9 @@
  * part none of them should be writing themselves.
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
 import { spawn, execFileSync } from "node:child_process";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { createServer } from "node:net";
 
 import { windowList, closeWindow } from "./windows.mjs";
@@ -79,6 +79,64 @@ export function resolveObsExe({ repoRoot, explicit, config = "RelWithDebInfo" })
 		"build_x64", "rundir", config, "bin", "64bit", "obs64.exe");
 }
 
+/** Path and start time (FILETIME) of a live process, or null. Start time tells a pid from its reuse. */
+function processInfo(pid) {
+	try {
+		const out = execFileSync("powershell.exe", ["-NoProfile", "-Command",
+			`$p = Get-Process -Id ${Number(pid)} -ErrorAction Stop; "$($p.Path)|$($p.StartTime.ToFileTimeUtc())"`],
+		{ encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+		const [path, start] = out.split("|");
+		return path && start ? { path, start } : null;
+	} catch {
+		return null;
+	}
+}
+
+const samePath = (a, b) => resolve(a).toLowerCase() === resolve(b).toLowerCase();
+
+/**
+ * Kill the OBS a previous run recorded in pidFile, if that exact process is still alive. Matches
+ * on pid, executable and start time: the developer runs this rundir by hand and has their own OBS.
+ */
+export function reapStaleObs({ pidFile, exe, say = () => {} }) {
+	let rec;
+	try {
+		rec = JSON.parse(readFileSync(pidFile, "utf8"));
+	} catch {
+		return;
+	}
+	const info = alive(rec.pid) ? processInfo(rec.pid) : null;
+	if (info && samePath(info.path, exe) && samePath(rec.exe, exe) && info.start === rec.start) {
+		say(`killing OBS ${rec.pid} left behind by an earlier run`);
+		try { execFileSync("taskkill", ["/PID", String(rec.pid), "/T", "/F"], { stdio: "ignore" }); } catch { /* gone */ }
+	}
+	rmSync(pidFile, { force: true });
+}
+
+/**
+ * A detached watcher that kills OBS's tree once this process is gone without having stopped it
+ * (a hard kill skips every handler). It exits by itself as soon as either process is gone.
+ */
+function spawnWatchdog(obsPid) {
+	// HasExited as well as a failed lookup: a dead process another handle still references stays findable by pid.
+	const script =
+		"function Gone($p) { -not $p -or $p.HasExited }; " +
+		`$n = Get-Process -Id ${process.pid} -ErrorAction SilentlyContinue; $o = Get-Process -Id ${obsPid} -ErrorAction SilentlyContinue; ` +
+		"while (-not (Gone $n) -and -not (Gone $o)) { Start-Sleep -Seconds 1 }; " +
+		"if ((Gone $n) -and -not (Gone $o)) { taskkill /PID $o.Id /T /F | Out-Null }";
+	try {
+		// Detached so it breaks away from any job object that dies with this process. Through cmd
+		// because a console-less powershell exits without running its command.
+		const w = spawn("cmd.exe", ["/d", "/c", "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+			{ detached: true, stdio: "ignore", windowsHide: true });
+		w.once("error", () => {});
+		w.unref();
+		return w.pid;
+	} catch {
+		return null;
+	}
+}
+
 /** The rundir root - the directory holding bin\, data\ and obs-plugins\ - for an obs64.exe. */
 export function rundirOf(exe) {
 	return join(dirname(exe), "..", "..");
@@ -130,7 +188,7 @@ export async function devtoolsUp(port) {
  *   --multi               don't argue with an OBS the developer already has open
  *   --disable-updater     no network on the critical path
  */
-export async function launchObs({ exe, pageUrl, collection, port, timeoutMs = 120000, say = () => {}, onSpawn = () => {} }) {
+export async function launchObs({ exe, pageUrl, collection, port, pidFile, timeoutMs = 120000, say = () => {}, onSpawn = () => {} }) {
 	assertObsExe(exe);
 
 	const args = ["--portable", "--disable-shutdown-check", "--multi", "--disable-updater"];
@@ -159,9 +217,34 @@ export async function launchObs({ exe, pageUrl, collection, port, timeoutMs = 12
 
 	child.unref();
 
+	let watchdogPid = null;
+	if (child.pid) {
+		watchdogPid = spawnWatchdog(child.pid);
+		const info = processInfo(child.pid);
+		if (pidFile && info) {
+			mkdirSync(dirname(pidFile), { recursive: true });
+			writeFileSync(pidFile, JSON.stringify({ pid: child.pid, exe, start: info.start }));
+		}
+	}
+
+	const stopWatchdog = () => {
+		if (watchdogPid && alive(watchdogPid)) {
+			try { execFileSync("taskkill", ["/PID", String(watchdogPid), "/T", "/F"], { stdio: "ignore" }); } catch { /* gone */ }
+		}
+		watchdogPid = null;
+	};
+
 	const obs = {
 		pid: child.pid,
 		exe,
+		/** Leave OBS running past this process (--keep-open): the watchdog would otherwise kill it. */
+		release() { stopWatchdog(); },
+		/** OBS has already exited on its own; drop the watchdog and the record without signalling a pid that may be reused. */
+		exited() {
+			this.pid = null;
+			stopWatchdog();
+			if (pidFile) rmSync(pidFile, { force: true });
+		},
 		stop() {
 			if (!this.pid) return;
 			const pid = this.pid;
@@ -174,6 +257,9 @@ export async function launchObs({ exe, pageUrl, collection, port, timeoutMs = 12
 				try { execFileSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore" }); } catch { /* gone */ }
 			}
 			reap(helpers);
+			// The watchdog exits by itself once OBS is gone; this just doesn't wait a second for it.
+			stopWatchdog();
+			if (pidFile) rmSync(pidFile, { force: true });
 		},
 	};
 
@@ -224,6 +310,6 @@ export async function closeObsLikeUser(obs, { workDir, timeoutMs = 60000 }) {
 		obs.stop();
 		throw new Error(`OBS did not exit within ${timeoutMs / 1000}s of its window being closed`);
 	}
-	obs.pid = null;
+	obs.exited();
 	reap(helpers);
 }
