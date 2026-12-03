@@ -15,6 +15,7 @@
 
 import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import { basename, extname, join } from "node:path";
+import { describeHolders } from "./holders.mjs";
 
 const MARKER = ".written-by-the-test-harness";
 const PROFILE = "SLTest";
@@ -24,6 +25,34 @@ const ini = (sections) =>
 		.map(([name, keys]) =>
 			`[${name}]\n` + Object.entries(keys).map(([k, v]) => `${k}=${v}`).join("\n"))
 		.join("\n") + "\n";
+
+const BUSY = new Set(["EBUSY", "EPERM", "EACCES"]);
+const WIPE_RETRY_MS = 10000;
+
+/**
+ * rmSync that retries a busy entry for a while, and names whoever holds it: on the first
+ * failure even if a retry then succeeds, so a leak stays visible, and in the final error.
+ */
+function removeEntry(path, rundir) {
+	const deadline = Date.now() + WIPE_RETRY_MS;
+	let reported = false;
+	for (;;) {
+		try {
+			rmSync(path, { recursive: true, force: true });
+			return;
+		} catch (e) {
+			if (!BUSY.has(e?.code)) throw e;
+			const last = Date.now() >= deadline;
+			const holders = reported && !last ? "" : describeHolders(path, rundir);
+			if (!reported) {
+				console.error(`  could not remove ${path} (${e.code}); retrying for ${WIPE_RETRY_MS / 1000}s\n${holders.replace(/^/gm, "    ")}`);
+				reported = true;
+			}
+			if (last) throw new Error(`${e.message}\n${holders}`, { cause: e });
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+		}
+	}
+}
 
 /**
  * Write a clean profile into a rundir, removing whatever the harness put there last time.
@@ -49,10 +78,12 @@ export function seedProfile({ rundir, collection, replace = {}, force = false })
 	// scene collections, its .bak files and whatever else OBS saved on the way out would all
 	// survive, and a later suite could see them. Clear everything except the logs, which the
 	// failure diagnostics and the CI artifact both want to keep.
+	// The marker stays through a failed wipe, so the next suite sees a tree the harness owns
+	// instead of one that "belongs to someone else".
 	if (existsSync(configDir)) {
 		for (const entry of readdirSync(configDir)) {
-			if (entry === "logs") continue;
-			rmSync(join(configDir, entry), { recursive: true, force: true });
+			if (entry === "logs" || entry === MARKER) continue;
+			removeEntry(join(configDir, entry), rundir);
 		}
 	}
 
