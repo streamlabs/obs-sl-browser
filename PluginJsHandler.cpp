@@ -276,10 +276,14 @@ void PluginJsHandler::freezeCheckThread()
 {
 	while (m_running)
 	{
-		if (nowMs() - m_lastUiHeartbeatMs > 30000)
+		const auto lastHeartbeat = m_lastUiHeartbeatMs.load();
+		if (nowMs() - lastHeartbeat > 30000)
 		{
 			blog(LOG_ERROR, "PluginJsHandler::freezeCheckThread - UI seems frozen.");
 			int result = MessageBoxA(0, "The UI is not responding.\nForce OBS to close? A crash report will be written.", "Frozen", MB_YESNO | MB_ICONERROR);
+
+			if (!m_running || m_lastUiHeartbeatMs != lastHeartbeat)
+				continue;
 
 			if (result == IDYES)
 			{
