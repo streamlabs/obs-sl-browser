@@ -10,6 +10,8 @@ import { spawn, execFileSync } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 import { createServer } from "node:net";
 
+import { windowList, closeWindow } from "./windows.mjs";
+
 /** Blocks the thread. Needed in teardown, which runs from signal handlers and cannot await. */
 export const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -21,6 +23,41 @@ export function alive(pid) {
 		return true;
 	} catch {
 		return false;
+	}
+}
+
+/** Every process descended from pid, found while their parent links still exist. */
+function descendantsOf(pid) {
+	if (!pid) return [];
+	try {
+		const out = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+			"Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId | ConvertTo-Json -Compress"],
+			{ encoding: "utf8", timeout: 30000, windowsHide: true });
+		const rows = [].concat(JSON.parse(out.trim()));
+		const found = new Set([pid]);
+		for (let grew = true; grew;) {
+			grew = false;
+			for (const p of rows) {
+				if (found.has(p.ParentProcessId) && !found.has(p.ProcessId)) { found.add(p.ProcessId); grew = true; }
+			}
+		}
+		found.delete(pid);
+		return [...found];
+	} catch {
+		return [];
+	}
+}
+
+/**
+ * Wait for these processes to exit, then kill any that did not. Browser helpers can outlive
+ * a gracefully closed obs64, out of reach of its process tree, and one still holding a file
+ * in the config dir breaks the next suite's profile reset.
+ */
+function reap(pids, { waitMs = 10000 } = {}) {
+	const deadline = Date.now() + waitMs;
+	while (pids.some(alive) && Date.now() < deadline) sleepSync(250);
+	for (const pid of pids.filter(alive)) {
+		try { execFileSync("taskkill", ["/PID", String(pid), "/F"], { stdio: "ignore" }); } catch { /* gone */ }
 	}
 }
 
@@ -202,16 +239,24 @@ export async function launchObs({ exe, pageUrl, collection, port, pidFile, timeo
 		exe,
 		/** Leave OBS running past this process (--keep-open): the watchdog would otherwise kill it. */
 		release() { stopWatchdog(); },
+		/** OBS has already exited on its own; drop the watchdog and the record without signalling a pid that may be reused. */
+		exited() {
+			this.pid = null;
+			stopWatchdog();
+			if (pidFile) rmSync(pidFile, { force: true });
+		},
 		stop() {
 			if (!this.pid) return;
 			const pid = this.pid;
 			this.pid = null;
+			const helpers = descendantsOf(pid);
 			// No /F on the first pass: that sends WM_CLOSE so OBS saves and exits properly.
 			try { execFileSync("taskkill", ["/PID", String(pid), "/T"], { stdio: "ignore" }); } catch { /* gone */ }
 			for (let i = 0; i < 30 && alive(pid); i++) sleepSync(200);
 			if (alive(pid)) {
 				try { execFileSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore" }); } catch { /* gone */ }
 			}
+			reap(helpers);
 			// The watchdog exits by itself once OBS is gone; this just doesn't wait a second for it.
 			stopWatchdog();
 			if (pidFile) rmSync(pidFile, { force: true });
@@ -245,4 +290,26 @@ export async function launchObs({ exe, pageUrl, collection, port, pidFile, timeo
 	throw new Error(
 		`OBS did not open port ${port} within ${timeoutMs / 1000}s. ` +
 		`It may be sitting on a dialog; start it by hand once, then retry.`);
+}
+
+/**
+ * Close OBS the way a user does: post WM_CLOSE to its main window and wait for it to exit,
+ * so it saves its config on the way out. stop() ends up in the same place but gives up
+ * after six seconds and kills it.
+ */
+export async function closeObsLikeUser(obs, { workDir, timeoutMs = 60000 }) {
+	const pid = obs.pid;
+	const main = windowList(workDir, pid).find((w) => w.title.startsWith("OBS "));
+	if (!main) throw new Error("OBS has no main window to close");
+	const helpers = descendantsOf(pid);
+	closeWindow(workDir, main.title, pid);
+
+	const deadline = Date.now() + timeoutMs;
+	while (alive(pid) && Date.now() < deadline) await sleep(250);
+	if (alive(pid)) {
+		obs.stop();
+		throw new Error(`OBS did not exit within ${timeoutMs / 1000}s of its window being closed`);
+	}
+	obs.exited();
+	reap(helpers);
 }
