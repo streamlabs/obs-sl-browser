@@ -254,6 +254,9 @@ const ZIP_FILES = [
 // non-ASCII one whose utf-8 encoding is three bytes long.
 const EXACT = 'first\r\nsecond\n\ttab "quote" \\backslash\\ check ✓\r\n';
 
+// CJK on purpose: it is outside the ANSI code page of any non-CJK machine, so a narrow path fails.
+const UNICODE_FILE = "ünï-日本.txt";
+
 // Every character outside ascii is more than one utf-8 byte, which is the whole point: widening
 // the name a byte at a time produces a different name, and a launch that fails as file-not-found.
 const UNICODE_RUNNER = "runner-ünïcodé.exe";
@@ -417,6 +420,27 @@ export default {
 
 			await r.step("fs_writeFile onto a directory is an error", async () =>
 				wantError("fs_writeFile", await cdp.call("fs_writeFile", P("a"), "x", false)));
+
+			/* ------------------------------------- non-ascii names in the api --- */
+
+			await r.step("fs_readFile opens a file with a non-ascii name", async () => {
+				writeFileSync(A(UNICODE_FILE), "unicode name contents");
+				const res = await cdp.call("fs_readFile", A(UNICODE_FILE));
+				const bad = diag("fs_readFile", res);
+				if (bad) return bad;
+				if (res.error) return res.error;
+				if (res.contents !== "unicode name contents") return `got ${short(res)}`;
+			});
+
+			await r.step("fs_queryDownloadsFolder lists a non-ascii name, with forward slashes", async () => {
+				const res = await cdp.call("fs_queryDownloadsFolder");
+				const bad = diag("fs_queryDownloadsFolder", res);
+				if (bad) return bad;
+				if (!Array.isArray(res)) return `got ${short(res)}`;
+
+				const want = A(UNICODE_FILE).replaceAll("\\", "/");
+				if (!res.includes(want)) return `${JSON.stringify(want)} is not among the ${res.length} entries`;
+			});
 
 			/* -------------------------------------------------------- fs_sha256 --- */
 
@@ -1101,19 +1125,11 @@ export default {
 				if (typeof res.path !== "string") return `path came back as ${short(res)}`;
 				if (!res.path.endsWith(name)) return `path is ${JSON.stringify(res.path)}, expected it to end with ${JSON.stringify(name)}`;
 
-				/*
-				 * A file arrived, but not necessarily under that name.
-				 * WindowsFunctions::DownloadFile takes the destination as a narrow string and hands
-				 * it to std::ofstream, which reads it as the active ANSI code page - so a name with
-				 * anything outside that page is mangled on the way to disk. That is a separate
-				 * defect from the crash this step covers, in code this change does not touch, so
-				 * the assertion is that the download happened and the name is only reported.
-				 */
 				const landed = created.length === 1 ? readdirSync(created[0]) : [];
 				if (landed.length !== 1) {
 					return `expected one file in the download directory, found ${landed.length ? landed.join(", ") : "none"}`;
 				}
-				if (landed[0] !== name) r.info("download filename", `asked for ${name}, landed as ${landed[0]}`);
+				if (landed[0] !== name) return `asked for ${name}, landed as ${landed[0]}`;
 
 				const after = await cdp.call("sl_getVersionInfo");
 				if (diag("sl_getVersionInfo", after)) return "the plugin stopped answering after it";
