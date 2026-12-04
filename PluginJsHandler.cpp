@@ -272,28 +272,99 @@ void PluginJsHandler::workerThread()
 	}
 }
 
+namespace
+{
+constexpr long long kFrozenMs = 30000;
+// The heartbeat ticks every second; anything older means the UI thread is stalled right now.
+constexpr long long kResponsiveMs = 3000;
+// How long the UI must stay responsive before the prompt closes itself, so a flapping freeze keeps it up.
+constexpr long long kRecoveredMs = 5000;
+
+struct FreezePrompt
+{
+	const std::atomic<bool> &running;
+	const std::atomic<long long> &lastHeartbeatMs;
+	long long responsiveSinceMs = 0;
+	bool dismissed = false;
+};
+
+thread_local FreezePrompt *t_freezePrompt = nullptr;
+
+BOOL CALLBACK endFreezePromptWindow(HWND hwnd, LPARAM)
+{
+	wchar_t className[16] = {};
+	if (GetClassNameW(hwnd, className, _countof(className)) && wcscmp(className, L"#32770") == 0)
+		EndDialog(hwnd, IDNO);
+
+	return TRUE;
+}
+
+// Thread timer: dispatched by MessageBox's own modal loop on the watchdog thread.
+void CALLBACK freezePromptTimer(HWND, UINT, UINT_PTR, DWORD)
+{
+	FreezePrompt *prompt = t_freezePrompt;
+	if (!prompt || prompt->dismissed)
+		return;
+
+	const long long now = nowMs();
+	if (now - prompt->lastHeartbeatMs < kResponsiveMs)
+	{
+		if (!prompt->responsiveSinceMs)
+			prompt->responsiveSinceMs = now;
+	}
+	else
+	{
+		prompt->responsiveSinceMs = 0;
+	}
+
+	const bool recovered = prompt->responsiveSinceMs && now - prompt->responsiveSinceMs >= kRecoveredMs;
+	if (prompt->running && !recovered)
+		return;
+
+	prompt->dismissed = true;
+	EnumThreadWindows(GetCurrentThreadId(), endFreezePromptWindow, 0);
+}
+}
+
 void PluginJsHandler::freezeCheckThread()
 {
 	while (m_running)
 	{
-		const auto lastHeartbeat = m_lastUiHeartbeatMs.load();
-		if (nowMs() - lastHeartbeat > 30000)
+		if (nowMs() - m_lastUiHeartbeatMs > kFrozenMs)
 		{
 			blog(LOG_ERROR, "PluginJsHandler::freezeCheckThread - UI seems frozen.");
-			int result = MessageBoxA(0, "The UI is not responding.\nForce OBS to close? A crash report will be written.", "Frozen", MB_YESNO | MB_ICONERROR);
 
-			if (!m_running || m_lastUiHeartbeatMs != lastHeartbeat)
+			FreezePrompt prompt{m_running, m_lastUiHeartbeatMs};
+			t_freezePrompt = &prompt;
+			const UINT_PTR timer = SetTimer(nullptr, 0, 250, freezePromptTimer);
+			int result = MessageBoxA(0, "The UI is not responding.\nForce OBS to close? A crash report will be written.", "Frozen", MB_YESNO | MB_ICONERROR);
+			KillTimer(nullptr, timer);
+			t_freezePrompt = nullptr;
+
+			if (!m_running)
+				break;
+
+			if (prompt.dismissed)
+			{
+				blog(LOG_INFO, "PluginJsHandler::freezeCheckThread - UI recovered, freeze prompt closed.");
 				continue;
+			}
 
 			if (result == IDYES)
 			{
+				if (nowMs() - m_lastUiHeartbeatMs < kResponsiveMs)
+				{
+					blog(LOG_INFO, "PluginJsHandler::freezeCheckThread - UI is responding again, ignoring force close.");
+					continue;
+				}
+
 				// Try to invoke crash handler (works often enough to get reports we need)
 				*((unsigned int *)0) = 0xDEAD;
 				abort();
 			}
 
 			// Keep monitoring, but don't ask again until this freeze is over.
-			while (m_running && nowMs() - m_lastUiHeartbeatMs > 30000)
+			while (m_running && nowMs() - m_lastUiHeartbeatMs > kFrozenMs)
 				std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
 			continue;
