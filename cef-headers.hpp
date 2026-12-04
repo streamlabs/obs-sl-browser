@@ -29,6 +29,15 @@
 #define ENABLE_WASHIDDEN 0
 #endif
 
+#if defined(CEF_API_ADDED)
+#if CEF_API_ADDED(14500)
+#define SL_HAS_LOOPBACK_PERMISSION 1
+#endif
+#endif
+#ifndef SL_HAS_LOOPBACK_PERMISSION
+#define SL_HAS_LOOPBACK_PERMISSION 0
+#endif
+
 #define SendBrowserProcessMessage(browser, pid, msg)             \
 	CefRefPtr<CefFrame> mainFrame = browser->GetMainFrame(); \
 	if (mainFrame)                                           \
