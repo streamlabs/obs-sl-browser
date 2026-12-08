@@ -106,6 +106,7 @@ private:
 	void JS_OBS_SCENEITEM_REMOVE(const json11::Json &params, std::string &out_jsonReturn);
 	void JS_OBS_SCENEITEM_UPDATE(const json11::Json &params, std::string &out_jsonReturn);
 	void JS_OBS_GET_OUTPUT_STATE(const json11::Json &params, std::string &out_jsonReturn);
+	void JS_OBS_IS_LOADED(const json11::Json &params, std::string &out_jsonReturn);
 	void replayBufferRequest(const char *what, std::string &out_jsonReturn);
 	void JS_OBS_REPLAY_BUFFER_START(const json11::Json &params, std::string &out_jsonReturn);
 	void JS_OBS_REPLAY_BUFFER_STOP(const json11::Json &params, std::string &out_jsonReturn);

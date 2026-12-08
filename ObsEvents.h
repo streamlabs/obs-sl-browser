@@ -9,9 +9,11 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <obs.h>
 #include <obs-frontend-api.h>
+#include <obs.hpp>
 
 #include <json11/json11.hpp>
 
@@ -29,6 +31,8 @@ public:
 
 	void start();
 	void stop();
+
+	bool loaded() const { return m_loaded; }
 
 	static void onFrontendEvent(enum obs_frontend_event event, void *data);
 
@@ -69,8 +73,14 @@ private:
 	void dropSceneTransforms(const std::string &sceneUuid);
 	void setOutputState(const char *output, const char *state);
 	void watchFailedStart(const char *output);
+	void trackReconnect();
+	void untrackReconnect();
+	void setReconnecting(bool reconnecting, int retrySeconds);
+	std::vector<std::string> containerItemRemovals(obs_source_t *container);
 	void checkFailedStart(const std::string &output, const std::shared_ptr<PendingStart> &pending);
 	static void onOutputStarting(void *data, calldata_t *params);
+	static void onOutputReconnect(void *data, calldata_t *params);
+	static void onOutputReconnectSuccess(void *data, calldata_t *params);
 	void unregisterAllAppHotkeys();
 
 	void connectScenes();
@@ -123,6 +133,13 @@ private:
 	// The last transition seen per output, under m_mtx
 	std::map<std::string, OutputState> m_outputStates;
 	std::map<std::string, std::shared_ptr<PendingStart>> m_pendingStarts;
+
+	// The streaming output while it is watched for reconnects, set on the UI thread; m_reconnecting is under m_mtx
+	OBSOutputAutoRelease m_streamOutput;
+	OBSSignal m_reconnectSignal;
+	OBSSignal m_reconnectSuccessSignal;
+	bool m_reconnecting = false;
+	bool m_watchReconnect = false;
 
 	// appKey, then hotkey name. The AppHotkey is the callback's data, so it lives until obs_hotkey_unregister has returned
 	std::mutex m_hotkeyMtx;
