@@ -478,6 +478,16 @@ void ObsEvents::onOutputReconnectSuccess(void *data, calldata_t *)
 		self->setReconnecting(false, 0);
 }
 
+void ObsEvents::dualOutputAvailabilityChanged(bool available, const std::string &error)
+{
+	Json::object event{{"event", "dualOutputAvailabilityChanged"}, {"available", available}};
+
+	if (!error.empty())
+		event["error"] = error;
+
+	push(Json(event).dump());
+}
+
 /*static*/
 void ObsEvents::onOutputStarting(void *data, calldata_t *)
 {

@@ -798,7 +798,7 @@ public:
 			*	Vertical scenes are independent of main scenes: nothing pairs or mirrors them.
 			*
 			* The canvas is detached while a scene collection loads or switches, and dual output calls answer
-			*	{ "error": "Dual output unavailable" } during that window. Gate setup on dualoutput_getState().available.
+			*	{ "error": "Dual output unavailable" } during that window. Listen for dualOutputAvailabilityChanged (events_registerReceiver), and read dualoutput_getState().available when registering.
 			*/
 
 			// .(@function(arg1))
@@ -1000,6 +1000,7 @@ public:
 			//			sceneCollectionChanged { "event", "name" }
 			//			obsLoaded { "event" }
 			//		The events below are not held back while obs loads or a scene collection switches
+			//			dualOutputAvailabilityChanged { "event", "available", "error"? }, when the vertical canvas becomes unusable or usable. A switch sends false, then true, or false with "error" when the canvas could not be attached. Nothing is replayed on registration and the order against sceneCollectionChanged is not defined
 			//			outputStateChanged { "event", "output": "streaming" | "recording" | "replayBuffer" | "virtualcam", "state", "time", "reconnecting" }
 			//				reconnecting is sent for "streaming" only, as in obs_get_output_state
 			//				state is "starting" | "started" | "stopping" | "stopped", and a recording also "paused". time is ISO 8601 UTC

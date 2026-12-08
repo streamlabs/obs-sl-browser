@@ -110,13 +110,16 @@ bool SlDualCanvas::attach()
 	if (m_canvas)
 		return true;
 
+	m_lastError.clear();
+
 	obs_video_info ovi;
 
 	const Size current = size();
 
 	if (!buildVideoInfo(ovi, current.width, current.height))
 	{
-		blog(LOG_ERROR, SL_DUAL_LOG_PREFIX "main video not initialized, cannot create canvas");
+		m_lastError = "main video not initialized, cannot create canvas";
+		blog(LOG_ERROR, SL_DUAL_LOG_PREFIX "%s", m_lastError.c_str());
 		return false;
 	}
 
@@ -139,7 +142,8 @@ bool SlDualCanvas::attach()
 	{
 		if (!obs_canvas_reset_video(m_canvas, &ovi))
 		{
-			blog(LOG_ERROR, SL_DUAL_LOG_PREFIX "reset video failed on adopted canvas");
+			m_lastError = "reset video failed on adopted canvas";
+			blog(LOG_ERROR, SL_DUAL_LOG_PREFIX "%s", m_lastError.c_str());
 			obs_canvas_release(m_canvas);
 			m_canvas = nullptr;
 			return false;
@@ -154,7 +158,8 @@ bool SlDualCanvas::attach()
 
 		if (!m_canvas)
 		{
-			blog(LOG_ERROR, SL_DUAL_LOG_PREFIX "obs_frontend_add_canvas failed");
+			m_lastError = "obs_frontend_add_canvas failed";
+			blog(LOG_ERROR, SL_DUAL_LOG_PREFIX "%s", m_lastError.c_str());
 			return false;
 		}
 

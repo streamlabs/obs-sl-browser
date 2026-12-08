@@ -2,6 +2,7 @@
 
 #include "SlDualConfig.hpp"
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -32,6 +33,9 @@ public:
 
 	void initialize();
 	void shutdown();
+
+	// Called on the UI thread whenever available() changes, with the reason when an attach failed. Set it before initialize(), which attaches.
+	void setAvailabilityCallback(std::function<void(bool available, const std::string &error)> callback);
 
 public: // control surface, UI thread only
 	// False in a stub build, before initialize(), and while the canvas is detached (scene collection loading/switching).
@@ -70,5 +74,8 @@ private:
 	// its output-state callback re-enters via instance()
 	friend class SlDualController;
 
+	void notifyAvailability(bool available, const std::string &error);
+
+	std::function<void(bool, const std::string &)> m_availabilityCallback;
 	std::unique_ptr<SlDualController> m_controller;
 };

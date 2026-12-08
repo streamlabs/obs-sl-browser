@@ -35,6 +35,9 @@ public:
 	bool resetVideo(uint32_t width, uint32_t height);
 
 	bool valid() const { return m_canvas != nullptr; }
+
+	// Why the last attach failed; empty when it did not.
+	const std::string &lastError() const { return m_lastError; }
 	video_t *video() const;
 
 	struct Size
@@ -109,6 +112,7 @@ private:
 	void deselectAllInActive();
 
 	obs_canvas_t *m_canvas = nullptr;
+	std::string m_lastError;
 
 	// owned reference, instance belongs to SlDualTransitions
 	obs_source_t *m_transition = nullptr;

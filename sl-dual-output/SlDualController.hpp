@@ -105,6 +105,9 @@ private: // event details
 	// Safe to call repeatedly; used at init, FINISHED_LOADING and collection changes, since the frontend owns canvas lifetime per collection.
 	void ensureCanvas();
 
+	// Tells the facade's callback when availability or its error changed since the last call, so repeated settle points stay quiet.
+	void publishAvailability(const std::string &error = {});
+
 private: // persistence (scene collection, key "sl-dual-output")
 	obs_data_t *buildSaveData() const;
 	void applyLoadedData(obs_data_t *data);
@@ -141,4 +144,6 @@ private:
 	bool m_restartOutputAfterCollectionChange = false;
 	// Set from STREAMING_STARTING and cleared at STOPPED, covering the window obs_frontend_streaming_active() misses.
 	bool m_mainStreamStarting = false;
+	bool m_publishedAvailable = false;
+	std::string m_publishedError;
 };

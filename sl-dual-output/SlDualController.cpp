@@ -128,6 +128,20 @@ void SlDualController::ensureCanvas()
 		if (dock)
 			dock->setPreviewActive(true);
 	}
+
+	publishAvailability(canvas->valid() ? std::string() : canvas->lastError());
+}
+
+void SlDualController::publishAvailability(const std::string &error)
+{
+	const bool available = canvas && canvas->valid();
+
+	if (available == m_publishedAvailable && error == m_publishedError)
+		return;
+
+	m_publishedAvailable = available;
+	m_publishedError = error;
+	SlDualOutput::instance().notifyAvailability(available, error);
 }
 
 void SlDualController::shutdown()
@@ -604,7 +618,10 @@ void SlDualController::onCollectionChanging()
 	releaseMultitrackClaim();
 
 	if (canvas)
+	{
 		canvas->detach();
+		publishAvailability();
+	}
 
 	// unbinds the source list from dying scenes
 	refreshSceneUi();
