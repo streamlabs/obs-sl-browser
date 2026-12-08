@@ -396,6 +396,13 @@ bool BrowserClient::JS_TABS_SHOW_WINDOW(CefRefPtr<CefBrowser> &browser, int32_t 
 	QMetaObject::invokeMethod(
 		qApp,
 		[elementsPtr]() {
+			if (elementsPtr->closed)
+			{
+				std::lock_guard<std::mutex> lock(elementsPtr->hiddenStateMutex);
+				--elementsPtr->pendingHiddenOperations;
+				return;
+			}
+
 			elementsPtr->widget->show();
 
 			HWND hwnd = HWND(elementsPtr->widget->winId());

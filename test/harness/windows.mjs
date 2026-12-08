@@ -74,8 +74,19 @@ public static class SltWindows {
 "@
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $all = [SltWindows]::All()
+# The plugin's windows belong to its sl-browser child, so the pid of obs also covers its descendants.
+$owned = @{}
+if ($OwnerPid -ne 0) {
+	$owned[[uint32]$OwnerPid] = $true
+	$procs = @(Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId)
+	do {
+		$grew = $false
+		foreach ($p in $procs) { if ($owned.ContainsKey([uint32]$p.ParentProcessId) -and -not $owned.ContainsKey([uint32]$p.ProcessId)) { $owned[[uint32]$p.ProcessId] = $true; $grew = $true } }
+	} while ($grew)
+}
+function Test-Owned($h) { $OwnerPid -eq 0 -or $owned.ContainsKey([uint32][SltWindows]::OwnerOf($h)) }
 if ($Action -eq 'close') {
-	$hit = $all | Where-Object { $_.Value -eq $Title } | Select-Object -First 1
+	$hit = $all | Where-Object { $_.Value -eq $Title -and (Test-Owned $_.Key) } | Select-Object -First 1
 	if ($hit) { [void][SltWindows]::Close($hit.Key) }
 	ConvertTo-Json -Compress -InputObject @{ closed = [bool]$hit }
 } elseif ($Action -eq 'tray-click') {
@@ -83,11 +94,11 @@ if ($Action -eq 'close') {
 	if ($hit) { [void][SltWindows]::TrayClick($hit.Key) }
 	ConvertTo-Json -Compress -InputObject @{ found = [bool]$hit }
 } elseif ($Action -eq 'client-size') {
-	$hit = $all | Where-Object { $_.Value -eq $Title } | Select-Object -First 1
+	$hit = $all | Where-Object { $_.Value -eq $Title -and (Test-Owned $_.Key) } | Select-Object -First 1
 	$size = if ($hit) { [SltWindows]::ClientSize($hit.Key) } else { @(0, 0) }
 	ConvertTo-Json -Compress -InputObject @{ width = $size[0]; height = $size[1] }
 } elseif ($Action -eq 'state') {
-	$hit = $all | Where-Object { $_.Value -eq $Title } | Select-Object -First 1
+	$hit = $all | Where-Object { $_.Value -eq $Title -and (Test-Owned $_.Key) } | Select-Object -First 1
 	$h = if ($hit) { [IntPtr]::new($hit.Key) } else { [IntPtr]::Zero }
 	ConvertTo-Json -Compress -InputObject @{ found = [bool]$hit; visible = [bool]($hit -and [SltWindows]::IsWindowVisible($h)); minimized = [bool]($hit -and [SltWindows]::IsIconic($h)) }
 } else {
@@ -96,7 +107,7 @@ if ($Action -eq 'close') {
 	foreach ($p in Get-Process) { $names[[uint32]$p.Id] = $p.ProcessName }
 	$rows = @(foreach ($w in $all) {
 		$owner = [SltWindows]::OwnerOf($w.Key)
-		if ($OwnerPid -ne 0 -and $owner -ne $OwnerPid) { continue }
+		if (-not (Test-Owned $w.Key)) { continue }
 		$name = $names[[uint32]$owner]
 		@{ title = $w.Value; pid = [int]$owner; class = [SltWindows]::ClassOf($w.Key); process = if ($name) { $name } else { '' } }
 	})
@@ -104,27 +115,23 @@ if ($Action -eq 'close') {
 }
 `;
 
-let scriptPath = null;
-
 function run(workDir, args) {
-	if (!scriptPath) {
-		mkdirSync(workDir, { recursive: true });
-		scriptPath = join(workDir, "windows.ps1");
-		writeFileSync(scriptPath, SCRIPT);
-	}
+	mkdirSync(workDir, { recursive: true });
+	const scriptPath = join(workDir, "windows.ps1");
+	writeFileSync(scriptPath, SCRIPT);
 	const out = execFileSync("powershell.exe",
 		["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptPath, ...args],
 		{ encoding: "utf8", timeout: 30000, windowsHide: true });
 	return JSON.parse(out.trim());
 }
 
-/** {title, pid, class, process} for every top-level window that has a title, or only those of one process. */
+/** {title, pid, class, process} for every top-level window that has a title, or only those of one process and its children. */
 export function windowList(workDir, pid = 0) {
 	const r = run(workDir, ["list", "", String(pid)]);
 	return Array.isArray(r) ? r : [r];
 }
 
-/** The titles of every top-level window that has one, or only those of the process with this pid. */
+/** The titles of every top-level window that has one, or only those of the process with this pid and its children. */
 export function windowTitles(workDir, pid = 0) {
 	return windowList(workDir, pid).map((w) => w.title);
 }
@@ -134,14 +141,14 @@ export function describeWindow(w) {
 	return `"${w.title}" (${w.class}, ${w.process} ${w.pid})`;
 }
 
-/** Post WM_CLOSE to the first window with exactly this title. True if there was one. */
-export function closeWindow(workDir, title) {
-	return run(workDir, ["close", title]).closed;
+/** Post WM_CLOSE to the first window with exactly this title, of this process or its children if a pid is given. True if there was one. */
+export function closeWindow(workDir, title, pid = 0) {
+	return run(workDir, ["close", title, String(pid)]).closed;
 }
 
-/** {found, visible, minimized} for the first window with exactly this title. Hidden windows are found too. */
-export function windowState(workDir, title) {
-	return run(workDir, ["state", title]);
+/** {found, visible, minimized} for the first window with exactly this title, of this process or its children if a pid is given. Hidden windows are found too. */
+export function windowState(workDir, title, pid = 0) {
+	return run(workDir, ["state", title, String(pid)]);
 }
 
 /** Clicks the tray icon of the process with this pid, which obs answers by showing or hiding its window. True if it has one. */
@@ -149,7 +156,7 @@ export function clickTrayIcon(workDir, pid) {
 	return run(workDir, ["tray-click", "QTrayIconMessageWindow", String(pid)]).found;
 }
 
-/** Native client dimensions, in physical pixels, for a top-level window. */
-export function clientSize(workDir, title) {
-	return run(workDir, ["client-size", title]);
+/** Native client dimensions, in physical pixels, for a top-level window, of this process or its children if a pid is given. */
+export function clientSize(workDir, title, pid = 0) {
+	return run(workDir, ["client-size", title, String(pid)]);
 }
