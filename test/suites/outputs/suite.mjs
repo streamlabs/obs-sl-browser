@@ -282,6 +282,14 @@ export default {
 
 				await sleep(SETTLE_MS);
 
+				const evs = await events();
+
+				if (evs.some((e) => e.event === "streamingReconnect")) return evidence("a streamingReconnect for a stream that never started");
+
+				const streaming = evs.filter((e) => e.event === "outputStateChanged" && e.output === "streaming");
+
+				if (streaming.length === 0 || streaming.some((e) => e.reconnecting !== false)) return evidence(`reconnecting is not false in ${JSON.stringify(streaming)}`);
+
 				const opened = windows().filter((w) => !before.includes(w.title));
 
 				if (opened.length) return evidence(`windows opened: ${opened.map(describeWindow).join(", ")}`);

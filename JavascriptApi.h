@@ -155,6 +155,7 @@ public:
 		JS_OBS_GET_TRANSITIONS,
 		JS_OBS_REPLAY_BUFFER_GET_SETTINGS,
 		JS_OBS_REPLAY_BUFFER_SET_DURATION,
+		JS_OBS_IS_LOADED,
 	};
 
 public:
@@ -499,8 +500,14 @@ public:
 
 			// .(@function(arg1))
 			//	The state of the outputs, as of the last change obs reported. Before the first one an output is "started" or "stopped" with a "time" of ""
+			//		reconnecting is true from the first retry of a lost stream until it is back or has ended, as streamingReconnect reports
 			//		Example arg1 = { "streaming": { "state": ".", "time": ".", "reconnecting": false }, "recording": { "state": ".", "time": ".", "paused": false }, "replayBuffer": { "state": ".", "time": "." }, "virtualcam": { "active": false } }
 			{"obs_get_output_state", JS_OBS_GET_OUTPUT_STATE},
+
+			// .(@function(arg1))
+			//	Whether obs has finished loading, which is when the obsLoaded event is sent. Answers at once, also while obs loads, when other functions wait for it
+			//		Example arg1 = { "loaded": false }
+			{"obs_isLoaded", JS_OBS_IS_LOADED},
 
 			// .(@function(arg1))
 			//	Starts the replay buffer. The result is an outputStateChanged event for "replayBuffer"
@@ -512,7 +519,7 @@ public:
 			{"obs_replay_buffer_stop", JS_OBS_REPLAY_BUFFER_STOP},
 
 			// .(@function(arg1))
-			//	Saves what the running replay buffer holds. The result is a replayBufferSaved event
+			//	Saves what the running replay buffer holds. The result is a replayBufferSaving event, then a replayBufferSaved event
 			//		Example arg1 = {} or { "error": "." }. An error when it is not running
 			{"obs_replay_buffer_save", JS_OBS_REPLAY_BUFFER_SAVE},
 
@@ -976,25 +983,32 @@ public:
 			// .(@function(arg1))
 			//		function is remembered internally and is not called on registration, only when something happens in obs. It is given arg 'string', a json object with an 'event' key
 			//		Registering again replaces the previous function. Only the main frame of a page can register
-			//		Nothing is sent before obs has finished loading, nor while a scene collection is switching. A switch ends with one sceneCollectionChanged, after which the page should re-read what it needs
+			//		Nothing is sent before obs has finished loading, which is announced by one obsLoaded event per obs session; obs_isLoaded answers for a page that registers late. Nor while a scene collection is switching. A switch ends with one sceneCollectionChanged, after which the page should re-read what it needs
+			//		Nothing is sent once obs starts shutting down
 			//		Events arrive in order, and one that cannot be delivered is dropped
 			//		Scene and sceneItem events cover the main canvas only, none arrive for the vertical canvas
 			//		Sources and scenes carry a name, which changes on rename, and a uuid, which does not. Private sources (transitions, audio monitors, ...) produce no events
 			//			sourceCreated { "event", "name", "uuid", "id", "isGroup" }
-			//			sourceRemoved { "event", "name", "uuid", "id" }
-			//			sourceRenamed { "event", "uuid", "prevName", "newName", "id" }, scenes included
+			//			sourceRemoved { "event", "name", "uuid", "id", "isGroup" }
+			//			sourceRenamed { "event", "uuid", "prevName", "newName", "id", "isGroup" }, scenes included
 			//			sourceUpdated { "event", "name", "uuid" }, at most 4 per second per source, the last change always reported
 			//			sceneCreated, sceneRemoved, sceneSwitched { "event", "name", "uuid" }
 			//			sceneItemAdded, sceneItemRemoved { "event", "scene", "sceneUuid", "itemId", "source", "sourceUuid" }
+			//				Removing a scene or group reports a sceneItemRemoved for each of its items: before sceneRemoved for a scene. For a group deleted from its scene they follow the folder's own sceneItemRemoved
 			//			sceneItemUpdated { "event", "scene", "sceneUuid", "itemId", "source", "sourceUuid", "reason": "visible" | "locked" | "transform" }
-			//				transform is at most 10 per second per item, the last change always reported, and carries "pos", "scale" and "rot" as of that change
+			//				transform is at most 10 per second per item, the last change always reported, and carries "pos", "scale", "rot" and "crop" { "left", "top", "right", "bottom" } as of that change
 			//			sceneCollectionChanged { "event", "name" }
+			//			obsLoaded { "event" }
 			//		The events below are not held back while obs loads or a scene collection switches
 			//			dualOutputAvailabilityChanged { "event", "available", "error"? }, when the vertical canvas becomes unusable or usable. A switch sends false, then true, or false with "error" when the canvas could not be attached. Nothing is replayed on registration and the order against sceneCollectionChanged is not defined
-			//			outputStateChanged { "event", "output": "streaming" | "recording" | "replayBuffer" | "virtualcam", "state", "time" }
+			//			outputStateChanged { "event", "output": "streaming" | "recording" | "replayBuffer" | "virtualcam", "state", "time", "reconnecting" }
+			//				reconnecting is sent for "streaming" only, as in obs_get_output_state
 			//				state is "starting" | "started" | "stopping" | "stopped", and a recording also "paused". time is ISO 8601 UTC
 			//				Desktop's live / ending / offline, recording / wrote, and running / offline are these, mapped by the page
-			//			replayBufferSaved { "event", "path" }
+			//			streamingReconnect { "event", "reconnecting", "time", "retrySeconds" }, when a stream that started loses its connection and obs retries. retrySeconds is the wait before the retry, sent with reconnecting true only, and left out for a retry that began before the stream was reported started
+			//				Sent on a change, not on every retry. A true is always followed by a false, before any stopping or stopped of the stream
+			//			replayBufferSaving { "event", "time" }, obs 33 and later, for every save whoever asked for it. No event follows a save that fails to write; the next replayBufferSaved or the replayBuffer stopping or stopped ends it
+			//			replayBufferSaved { "event", "path", "time" }
 			//			themeChanged { "event", "isDark", "id" }, as qt_getTheme
 			//			hotkey { "event", "appKey", "name", "pressed" }, for a key made with obs_hotkey_registerForApp. One with pressed true, one with pressed false
 			{"events_registerReceiver", JS_EVENTS_REGISTER_RECEIVER},

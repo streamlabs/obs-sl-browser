@@ -45,10 +45,28 @@ enum class Kind
 	Scene,
 };
 
+// Scenes and groups both hold items and signal them on their own handler
+bool isContainer(obs_source_t *source)
+{
+	return obs_source_is_scene(source) || obs_source_is_group(source);
+}
+
+// Other canvases make no events; a group of one is still listed by obs_enum_sources
+bool onMainCanvas(obs_source_t *source)
+{
+	OBSCanvasAutoRelease canvas = obs_source_get_canvas(source);
+	OBSCanvasAutoRelease main = obs_get_main_canvas();
+
+	return !canvas || canvas == main;
+}
+
 // What obs_query_all_sources lists are Sources, scenes are Scenes, everything else is nobody's business
 Kind classify(obs_source_t *source)
 {
 	if (!source)
+		return Kind::Ignore;
+
+	if (isContainer(source) && !onMainCanvas(source))
 		return Kind::Ignore;
 
 	if (obs_source_is_group(source))
@@ -123,21 +141,6 @@ std::array<float, 9> readTransform(obs_sceneitem_t *item)
 	return {pos.x, pos.y, scale.x, scale.y, obs_sceneitem_get_rot(item), static_cast<float>(crop.left), static_cast<float>(crop.top), static_cast<float>(crop.right), static_cast<float>(crop.bottom)};
 }
 
-// Scenes and groups both hold items and signal them on their own handler
-bool isContainer(obs_source_t *source)
-{
-	return obs_source_is_scene(source) || obs_source_is_group(source);
-}
-
-// Other canvases make no events; a group of one is still listed by obs_enum_sources
-bool onMainCanvas(obs_source_t *source)
-{
-	OBSCanvasAutoRelease canvas = obs_source_get_canvas(source);
-	OBSCanvasAutoRelease main = obs_get_main_canvas();
-
-	return !canvas || canvas == main;
-}
-
 // Names an item among all scenes: scene uuid, then item id
 std::string itemKey(calldata_t *params)
 {
@@ -147,10 +150,8 @@ std::string itemKey(calldata_t *params)
 	return str(obs_source_get_uuid(obs_scene_get_source(scene))) + ":" + std::to_string(obs_sceneitem_get_id(item));
 }
 
-Json::object itemEvent(const char *event, calldata_t *params)
+Json::object itemEvent(const char *event, obs_scene_t *scene, obs_sceneitem_t *item)
 {
-	auto *scene = static_cast<obs_scene_t *>(calldata_ptr(params, "scene"));
-	auto *item = static_cast<obs_sceneitem_t *>(calldata_ptr(params, "item"));
 	obs_source_t *sceneSource = obs_scene_get_source(scene);
 	obs_source_t *source = obs_sceneitem_get_source(item);
 	const int itemId = static_cast<int>(obs_sceneitem_get_id(item));
@@ -163,6 +164,11 @@ Json::object itemEvent(const char *event, calldata_t *params)
 		{"source", str(obs_source_get_name(source))},
 		{"sourceUuid", str(obs_source_get_uuid(source))},
 	});
+}
+
+Json::object itemEvent(const char *event, calldata_t *params)
+{
+	return itemEvent(event, static_cast<obs_scene_t *>(calldata_ptr(params, "scene")), static_cast<obs_sceneitem_t *>(calldata_ptr(params, "item")));
 }
 } // namespace
 
@@ -193,6 +199,7 @@ void ObsEvents::stop()
 		return;
 
 	unregisterAllAppHotkeys();
+	untrackReconnect();
 
 	signal_handler_t *global = obs_get_signal_handler();
 	signal_handler_disconnect(global, "source_create", onSourceCreate, this);
@@ -380,14 +387,95 @@ void ObsEvents::dropSceneTransforms(const std::string &sceneUuid)
 void ObsEvents::setOutputState(const char *output, const char *state)
 {
 	const std::string time = isoTimeNow();
+	Json::object event({{"event", "outputStateChanged"}, {"output", output}, {"state", state}, {"time", time}});
 
 	{
 		std::lock_guard<std::mutex> grd(m_mtx);
 		m_outputStates[output] = {state, time};
 		m_pendingStarts.erase(output);
+
+		if (std::strcmp(output, "streaming") == 0)
+			event["reconnecting"] = m_reconnecting;
 	}
 
-	push(Json(Json::object({{"event", "outputStateChanged"}, {"output", output}, {"state", state}, {"time", time}})).dump());
+	push(Json(std::move(event)).dump());
+}
+
+void ObsEvents::trackReconnect()
+{
+	untrackReconnect();
+
+	m_streamOutput = obs_frontend_get_streaming_output();
+
+	if (!m_streamOutput)
+		return;
+
+	{
+		std::lock_guard<std::mutex> grd(m_mtx);
+		m_watchReconnect = true;
+	}
+
+	signal_handler_t *handler = obs_output_get_signal_handler(m_streamOutput);
+	m_reconnectSignal.Connect(handler, "reconnect", onOutputReconnect, this);
+	m_reconnectSuccessSignal.Connect(handler, "reconnect_success", onOutputReconnectSuccess, this);
+
+	// STREAMING_STARTED is queued to the UI thread, so a retry may have begun before the signals were connected
+	if (obs_output_reconnecting(m_streamOutput))
+		setReconnecting(true, -1);
+}
+
+// A true is always followed by a false before the stream's stopping or stopped
+void ObsEvents::untrackReconnect()
+{
+	m_reconnectSignal.Disconnect();
+	m_reconnectSuccessSignal.Disconnect();
+	m_streamOutput = static_cast<obs_output_t *>(nullptr);
+
+	{
+		std::lock_guard<std::mutex> grd(m_mtx);
+		m_watchReconnect = false;
+	}
+
+	setReconnecting(false, 0);
+}
+
+void ObsEvents::setReconnecting(bool reconnecting, int retrySeconds)
+{
+	{
+		std::lock_guard<std::mutex> grd(m_mtx);
+
+		if (m_reconnecting == reconnecting || (reconnecting && !m_watchReconnect))
+			return;
+
+		m_reconnecting = reconnecting;
+
+		Json::object event({{"event", "streamingReconnect"}, {"reconnecting", reconnecting}, {"time", isoTimeNow()}});
+		if (reconnecting && retrySeconds >= 0)
+			event["retrySeconds"] = retrySeconds;
+
+		std::string json = Json(std::move(event)).dump();
+		enqueueLocked(json);
+	}
+
+	m_cv.notify_one();
+}
+
+/*static*/
+void ObsEvents::onOutputReconnect(void *data, calldata_t *params)
+{
+	auto *self = static_cast<ObsEvents *>(data);
+
+	if (self->m_running)
+		self->setReconnecting(true, static_cast<int>(calldata_int(params, "timeout_sec")));
+}
+
+/*static*/
+void ObsEvents::onOutputReconnectSuccess(void *data, calldata_t *)
+{
+	auto *self = static_cast<ObsEvents *>(data);
+
+	if (self->m_running)
+		self->setReconnecting(false, 0);
 }
 
 void ObsEvents::dualOutputAvailabilityChanged(bool available, const std::string &error)
@@ -500,8 +588,18 @@ Json ObsEvents::outputState()
 	};
 
 	Json::object streaming = describe("streaming", obs_frontend_streaming_active());
-	OBSOutputAutoRelease streamingOutput = obs_frontend_get_streaming_output();
-	streaming["reconnecting"] = streamingOutput && obs_output_reconnecting(streamingOutput);
+
+	if (m_streamOutput)
+	{
+		// The same value the events report
+		std::lock_guard<std::mutex> grd(m_mtx);
+		streaming["reconnecting"] = m_reconnecting;
+	}
+	else
+	{
+		OBSOutputAutoRelease streamingOutput = obs_frontend_get_streaming_output();
+		streaming["reconnecting"] = streamingOutput && obs_output_reconnecting(streamingOutput);
+	}
 
 	Json::object recording = describe("recording", obs_frontend_recording_active());
 	recording["paused"] = obs_frontend_recording_paused();
@@ -692,6 +790,30 @@ void ObsEvents::disconnectScene(obs_source_t *scene)
 	signal_handler_disconnect(handler, "destroy", onSceneDestroy, this);
 }
 
+// What a container loses when it dies: libobs removes its items after the container's signals are gone
+std::vector<std::string> ObsEvents::containerItemRemovals(obs_source_t *container)
+{
+	struct Collected
+	{
+		ObsEvents *self;
+		std::vector<std::string> events;
+	} collected{this, {}};
+
+	auto collect = [](obs_scene_t *scene, obs_sceneitem_t *item, void *data) {
+		auto *c = static_cast<Collected *>(data);
+		const std::string uuid = str(obs_source_get_uuid(obs_scene_get_source(scene)));
+		const std::string key = uuid + ":" + std::to_string(obs_sceneitem_get_id(item));
+
+		c->self->dropCoalesced("t:" + key);
+		c->self->dropTransform(key);
+		c->events.push_back(Json(itemEvent("sceneItemRemoved", scene, item)).dump());
+		return true;
+	};
+
+	obs_scene_enum_items(obs_group_or_scene_from_source(container), collect, &collected);
+	return std::move(collected.events);
+}
+
 /*static*/
 void ObsEvents::onSourceCreate(void *data, calldata_t *params)
 {
@@ -722,35 +844,48 @@ void ObsEvents::onSourceCreate(void *data, calldata_t *params)
 void ObsEvents::onSourceRemove(void *data, calldata_t *params)
 {
 	auto *self = static_cast<ObsEvents *>(data);
-	std::lock_guard<std::mutex> sourceGrd(self->m_sourceEventMtx);
 	obs_source_t *source = sourceFrom(params);
 	const Kind kind = classify(source);
 
 	if (kind == Kind::Ignore)
 		return;
 
+	const bool container = isContainer(source);
+
+	// Collected before m_sourceEventMtx, so a scene's lock is never held while waiting for it
+	std::vector<std::string> events;
+	if (container)
+		events = self->containerItemRemovals(source);
+
+	std::lock_guard<std::mutex> sourceGrd(self->m_sourceEventMtx);
 	const std::string uuid = str(obs_source_get_uuid(source));
 	const bool send = self->enabled();
-	std::string json;
 
 	if (send && kind == Kind::Scene)
 	{
-		json = Json(Json::object({{"event", "sceneRemoved"}, {"name", str(obs_source_get_name(source))}, {"uuid", uuid}})).dump();
+		events.push_back(Json(Json::object({{"event", "sceneRemoved"}, {"name", str(obs_source_get_name(source))}, {"uuid", uuid}})).dump());
 	}
 	else if (send)
 	{
-		json = Json(Json::object({{"event", "sourceRemoved"}, {"name", str(obs_source_get_name(source))}, {"uuid", uuid}, {"id", str(obs_source_get_id(source))}})).dump();
+		events.push_back(Json(Json::object({{"event", "sourceRemoved"}, {"name", str(obs_source_get_name(source))}, {"uuid", uuid}, {"id", str(obs_source_get_id(source))}, {"isGroup", obs_source_is_group(source)}})).dump());
 	}
 
 	{
 		std::lock_guard<std::mutex> grd(self->m_mtx);
 		self->m_coalesced.erase("u:" + uuid);
 		if (send)
-			self->enqueueLocked(json);
+			for (std::string &json : events)
+				self->enqueueLocked(json);
 	}
 
 	if (send)
 		self->m_cv.notify_one();
+
+	if (container)
+	{
+		self->dropSceneTransforms(uuid);
+		self->disconnectScene(source);
+	}
 }
 
 /*static*/
@@ -765,7 +900,7 @@ void ObsEvents::onSourceRename(void *data, calldata_t *params)
 
 	const std::string uuid = str(obs_source_get_uuid(source));
 	const std::string newName = str(calldata_string(params, "new_name"));
-	std::string json = Json(Json::object({{"event", "sourceRenamed"}, {"uuid", uuid}, {"prevName", str(calldata_string(params, "prev_name"))}, {"newName", newName}, {"id", str(obs_source_get_id(source))}})).dump();
+	std::string json = Json(Json::object({{"event", "sourceRenamed"}, {"uuid", uuid}, {"prevName", str(calldata_string(params, "prev_name"))}, {"newName", newName}, {"id", str(obs_source_get_id(source))}, {"isGroup", obs_source_is_group(source)}})).dump();
 
 	{
 		std::lock_guard<std::mutex> grd(self->m_mtx);
@@ -799,6 +934,13 @@ void ObsEvents::onSceneDestroy(void *data, calldata_t *params)
 {
 	auto *self = static_cast<ObsEvents *>(data);
 	obs_source_t *scene = sourceFrom(params);
+
+	// A group deleted from its scene dies here, with its items still in it
+	if (self->enabled())
+	{
+		for (std::string &json : self->containerItemRemovals(scene))
+			self->push(std::move(json));
+	}
 
 	self->dropSceneTransforms(str(obs_source_get_uuid(scene)));
 	self->disconnectScene(scene);
@@ -895,7 +1037,14 @@ void ObsEvents::onFrontendEvent(enum obs_frontend_event event, void *)
 	{
 		if (transition.event == event)
 		{
+			if (event == OBS_FRONTEND_EVENT_STREAMING_STOPPING || event == OBS_FRONTEND_EVENT_STREAMING_STOPPED)
+				self.untrackReconnect();
+
 			self.setOutputState(transition.output, transition.state);
+
+			if (event == OBS_FRONTEND_EVENT_STREAMING_STARTED)
+				self.trackReconnect();
+
 			if (std::strcmp(transition.state, "starting") == 0)
 				self.watchFailedStart(transition.output);
 			return;
@@ -906,10 +1055,16 @@ void ObsEvents::onFrontendEvent(enum obs_frontend_event event, void *)
 	{
 	case OBS_FRONTEND_EVENT_REPLAY_BUFFER_SAVED: {
 		char *path = obs_frontend_get_last_replay();
-		self.push(Json(Json::object({{"event", "replayBufferSaved"}, {"path", str(path)}})).dump());
+		self.push(Json(Json::object({{"event", "replayBufferSaved"}, {"path", str(path)}, {"time", isoTimeNow()}})).dump());
 		bfree(path);
 		break;
 	}
+
+#if LIBOBS_API_MAJOR_VER >= 33
+	case OBS_FRONTEND_EVENT_REPLAY_BUFFER_SAVING:
+		self.push(Json(Json::object({{"event", "replayBufferSaving"}, {"time", isoTimeNow()}})).dump());
+		break;
+#endif
 
 	case OBS_FRONTEND_EVENT_THEME_CHANGED: {
 		Json::object payload = theme().object_items();
@@ -921,6 +1076,7 @@ void ObsEvents::onFrontendEvent(enum obs_frontend_event event, void *)
 	case OBS_FRONTEND_EVENT_FINISHED_LOADING:
 		self.connectScenes();
 		self.m_loaded = true;
+		self.push(Json(Json::object({{"event", "obsLoaded"}})).dump());
 		break;
 
 	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGING:
@@ -953,6 +1109,11 @@ void ObsEvents::onFrontendEvent(enum obs_frontend_event event, void *)
 
 		break;
 	}
+
+	case OBS_FRONTEND_EVENT_SCRIPTING_SHUTDOWN:
+		self.m_loaded = false;
+		self.dropAllPending();
+		break;
 
 	case OBS_FRONTEND_EVENT_EXIT:
 		self.m_loaded = false;

@@ -25,6 +25,8 @@ const SETTLE_MS = 800;
 
 const COLOR = JSON.stringify({ color: 4278190335, width: 100, height: 100 });
 
+const ISO_TIME = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/;
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export default {
@@ -37,6 +39,7 @@ export default {
 	profile: (workDir) => ({
 		Output: { Mode: "Simple" },
 		SimpleOutput: { RecRB: "true", RecRBTime: 10, RecRBSize: 512, RecQuality: "Stream", FilePath: workDir.replaceAll("\\", "/") },
+		Hotkeys: { "OBSBasic.SaveReplayBuffer": JSON.stringify({ bindings: [{ key: "OBS_KEY_F22" }] }) },
 	}),
 
 	async run({ cdp, observer, say }) {
@@ -87,8 +90,21 @@ export default {
 			return r.list;
 		}
 
-		// Events are held until obs has finished loading, which this page has no way to hear about,
-		// so make things until one is heard
+		// Events are held until obs has finished loading, which obs_isLoaded answers while it still loads
+		await r.step("obs_isLoaded turns true once obs has finished loading, and obsLoaded is sent once if it was heard", async () => {
+			const first = await cdp.call("obs_isLoaded");
+
+			if (typeof first.loaded !== "boolean") return `reply ${JSON.stringify(first)}`;
+			if (!(await until(async () => (await cdp.call("obs_isLoaded")).loaded === true, { timeoutMs: 90000, everyMs: 250 }))) return "not loaded in 90 s";
+
+			await sleep(SETTLE_MS);
+
+			const loaded = (await events()).filter((e) => e.event === "obsLoaded").length;
+
+			if (first.loaded === false && loaded !== 1) return `${loaded} obsLoaded events after a false first reply`;
+			if (loaded > 1) return `${loaded} obsLoaded events`;
+		});
+
 		await r.step("events start flowing once obs has finished loading", async () => {
 			let n = 0;
 
@@ -458,6 +474,15 @@ export default {
 			if (typeof state.streaming.time !== "string" || typeof state.recording.time !== "string" || typeof state.replayBuffer.time !== "string") return "a time is not a string";
 		});
 
+		// A real key press, because that is what the user does: obs reads the keyboard itself and
+		// routes the hotkey onto the UI thread, which is the path the callback runs on.
+		const press = (vk) => {
+			const script = `Add-Type -Namespace K -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);'; [K.U]::keybd_event(${vk}, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 250; [K.U]::keybd_event(${vk}, 0, 2, [UIntPtr]::Zero)`;
+			const run = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8" });
+			return run.status === 0 ? undefined : `key press failed: ${run.stderr}`;
+		};
+
+		const F22 = 0x85;
 		let replayPath;
 
 		await r.step("replay buffer: start is starting then started, and the getter agrees", async () => {
@@ -479,7 +504,7 @@ export default {
 			if (typeof (await cdp.call("obs_replay_buffer_start")).error !== "string") return "no error for starting twice";
 		});
 
-		await r.step("replay buffer: save is one replayBufferSaved with the file that was written", async () => {
+		await r.step("replay buffer: save is a replayBufferSaving, then one replayBufferSaved with the file that was written", async () => {
 			await sleep(3000);
 
 			await clear();
@@ -493,13 +518,37 @@ export default {
 
 			await sleep(SETTLE_MS);
 
-			const why = exactly(await events(), { replayBufferSaved: 1 });
+			const evs = await events();
+			const why = exactly(evs, { replayBufferSaving: 1, replayBufferSaved: 1 });
 			if (why) return why;
 
-			replayPath = (await events())[0].path;
+			if (evs[0].event !== "replayBufferSaving") return `order ${evs.map((e) => e.event).join()}`;
+			if (evs.some((e) => !ISO_TIME.test(e.time))) return `times ${evs.map((e) => e.time).join()}`;
+
+			replayPath = evs[1].path;
 
 			if (typeof replayPath !== "string" || !replayPath) return `path ${replayPath}`;
 			if (!existsSync(replayPath)) return `${replayPath} does not exist`;
+		});
+
+		// The save hotkey is bound in the profile, so this is a save nobody asked the plugin for
+		await r.step("replay buffer: obs's own save hotkey is a replayBufferSaving, then one replayBufferSaved", async () => {
+			await sleep(3000);
+
+			await clear();
+
+			const pressed = press(F22);
+
+			if (pressed) return pressed;
+			if (!(await until(async () => (await events()).some((e) => e.event === "replayBufferSaved"), { timeoutMs: 20000, everyMs: 250 }))) return "no replayBufferSaved in 20 s";
+
+			await sleep(SETTLE_MS);
+
+			const evs = await events();
+			const why = exactly(evs, { replayBufferSaving: 1, replayBufferSaved: 1 });
+			if (why) return why;
+
+			if (evs[0].event !== "replayBufferSaving") return `order ${evs.map((e) => e.event).join()}`;
 		});
 
 		await r.step("replay buffer: stop is stopping then stopped, and a second stop is an error", async () => {
@@ -516,14 +565,6 @@ export default {
 			if (typeof (await cdp.call("obs_replay_buffer_stop")).error !== "string") return "no error for stopping twice";
 			if (typeof (await cdp.call("obs_replay_buffer_save")).error !== "string") return "no error for saving a stopped buffer";
 		});
-
-		// A real key press, because that is what the user does: obs reads the keyboard itself and
-		// routes the hotkey onto the UI thread, which is the path the callback runs on.
-		const press = (vk) => {
-			const script = `Add-Type -Namespace K -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);'; [K.U]::keybd_event(${vk}, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 250; [K.U]::keybd_event(${vk}, 0, 2, [UIntPtr]::Zero)`;
-			const run = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8" });
-			return run.status === 0 ? undefined : `key press failed: ${run.stderr}`;
-		};
 
 		const F24 = 0x87;
 		const F23 = 0x86;
@@ -661,7 +702,7 @@ export default {
 
 			const e = (await events()).find((x) => x.event === "sourceRemoved");
 
-			if (e.name !== "EvColor1" || e.uuid !== color.uuid || e.id !== "color_source_v3") return `payload ${JSON.stringify(e)}`;
+			if (e.name !== "EvColor1" || e.uuid !== color.uuid || e.id !== "color_source_v3" || e.isGroup !== false) return `payload ${JSON.stringify(e)}`;
 		});
 
 		await r.step("obs_source_destroy of a scene: one sceneRemoved", async () => {
@@ -698,6 +739,47 @@ export default {
 		await r.step("events flow again after the switch", async () => {
 			const why = await happens(() => cdp.call("obs_create_scene", "EvScene4"), { sceneCreated: 1 });
 			if (why) return why;
+		});
+
+		// Libobs frees a group's items when the group dies, after its own signals are gone
+		await r.step("obs_source_destroy of a group: one sceneItemRemoved for its child, then one sourceRemoved with isGroup", async () => {
+			// obs also prunes the group's folder item out of EvGScene on its next draw, which is its own sceneItemRemoved
+			await clear();
+			await cdp.call("obs_source_destroy", "EvGGroup2");
+			await sleep(SETTLE_MS);
+
+			const evs = await events();
+			const inGroup = evs.filter((e) => e.event === "sceneItemRemoved" && e.scene === "EvGGroup2");
+			const removed = evs.filter((e) => e.event === "sourceRemoved");
+
+			if (inGroup.length !== 1 || inGroup[0].source !== "EvGChild2") return `items ${JSON.stringify(inGroup)}`;
+			if (removed.length !== 1 || removed[0].name !== "EvGGroup2" || removed[0].isGroup !== true) return `sourceRemoved ${JSON.stringify(removed)}`;
+			if (evs.indexOf(inGroup[0]) > evs.indexOf(removed[0])) return `order ${evs.map((e) => e.event).join()}`;
+			if (evs.some((e) => !["sceneItemRemoved", "sourceRemoved"].includes(e.event))) return `other events ${JSON.stringify(evs)}`;
+		});
+
+		await r.step("obs_sceneitem_remove of a group: the folder's sceneItemRemoved, then one for each item inside", async () => {
+			const folder = (await items("EvGScene")).find((i) => i.sourceName === "EvGGroup");
+
+			if (!folder) return "EvGGroup is not an item of EvGScene";
+
+			await clear();
+
+			const reply = await cdp.call("obs_sceneitem_remove", "EvGScene", folder.id);
+
+			if (reply.error) return reply.error;
+
+			// The group is freed on libobs' destruction thread
+			if (!(await until(async () => (await events()).length >= 2, { timeoutMs: 10000, everyMs: 100 }))) return `got ${JSON.stringify(await events())}`;
+
+			await sleep(SETTLE_MS);
+
+			const evs = await events();
+			const why = exactly(evs, { sceneItemRemoved: 2 });
+			if (why) return why;
+
+			if (evs[0].scene !== "EvGScene" || evs[0].source !== "EvGGroup") return `folder ${JSON.stringify(evs[0])}`;
+			if (evs[1].scene !== "EvGGroup" || evs[1].source !== "EvGChild") return `child ${JSON.stringify(evs[1])}`;
 		});
 
 		return r.list;
