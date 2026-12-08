@@ -418,6 +418,10 @@ void ObsEvents::trackReconnect()
 	signal_handler_t *handler = obs_output_get_signal_handler(m_streamOutput);
 	m_reconnectSignal.Connect(handler, "reconnect", onOutputReconnect, this);
 	m_reconnectSuccessSignal.Connect(handler, "reconnect_success", onOutputReconnectSuccess, this);
+
+	// STREAMING_STARTED is queued to the UI thread, so a retry may have begun before the signals were connected
+	if (obs_output_reconnecting(m_streamOutput))
+		setReconnecting(true, -1);
 }
 
 // A true is always followed by a false before the stream's stopping or stopped
@@ -446,7 +450,7 @@ void ObsEvents::setReconnecting(bool reconnecting, int retrySeconds)
 		m_reconnecting = reconnecting;
 
 		Json::object event({{"event", "streamingReconnect"}, {"reconnecting", reconnecting}, {"time", isoTimeNow()}});
-		if (reconnecting)
+		if (reconnecting && retrySeconds >= 0)
 			event["retrySeconds"] = retrySeconds;
 
 		std::string json = Json(std::move(event)).dump();

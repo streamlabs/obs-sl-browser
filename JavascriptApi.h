@@ -1004,7 +1004,7 @@ public:
 			//				reconnecting is sent for "streaming" only, as in obs_get_output_state
 			//				state is "starting" | "started" | "stopping" | "stopped", and a recording also "paused". time is ISO 8601 UTC
 			//				Desktop's live / ending / offline, recording / wrote, and running / offline are these, mapped by the page
-			//			streamingReconnect { "event", "reconnecting", "time", "retrySeconds" }, when a stream that started loses its connection and obs retries. retrySeconds is the wait before the retry, sent with reconnecting true only
+			//			streamingReconnect { "event", "reconnecting", "time", "retrySeconds" }, when a stream that started loses its connection and obs retries. retrySeconds is the wait before the retry, sent with reconnecting true only, and left out for a retry that began before the stream was reported started
 			//				Sent on a change, not on every retry. A true is always followed by a false, before any stopping or stopped of the stream
 			//			replayBufferSaving { "event", "time" }, obs 33 and later, for every save whoever asked for it. No event follows a save that fails to write; the next replayBufferSaved or the replayBuffer stopping or stopped ends it
 			//			replayBufferSaved { "event", "path", "time" }
