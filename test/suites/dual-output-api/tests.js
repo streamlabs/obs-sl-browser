@@ -197,6 +197,8 @@
       return call("obs_scene_add", ctx.sceneA, ctx.sourceName, V);
     }).then(function (r) {
       checkOk(r, "scene_add on vertical");
+      check(r.item && typeof r.item.id === "number" && r.item.sourceName === ctx.sourceName && !!r.item.sourceUuid,
+        "scene_add on vertical did not return the new item: " + JSON.stringify(r));
       return call("obs_sceneitem_set_pos", ctx.sceneA, ctx.sourceName, 111, 222, V);
     }).then(function (r) {
       checkOk(r, "set_pos on vertical");
@@ -205,6 +207,22 @@
       checkOk(pos, "get_pos on vertical");
       check(Math.round(pos.x) === 111 && Math.round(pos.y) === 222,
         "position round-trip gave " + pos.x + "," + pos.y);
+    });
+  });
+
+  test("scene_add on a main scene returns the item obs_scene_get_items lists", function (ctx) {
+    var added;
+
+    return call("obs_scene_add", ctx.sceneSharedMain, ctx.sourceName).then(function (r) {
+      added = checkOk(r, "scene_add on main").item;
+      check(added && typeof added.id === "number", "no item in the reply: " + JSON.stringify(r));
+      return call("obs_scene_get_items", ctx.sceneSharedMain);
+    }).then(function (listed) {
+      checkOk(listed, "get_items on main");
+      check(listed.items.length === 1 && listed.items[0].id === added.id,
+        "returned id " + added.id + ", listed " + JSON.stringify(listed.items.map(function (i) { return i.id; })));
+      check(listed.items[0].sourceName === added.sourceName && listed.items[0].sourceUuid === added.sourceUuid,
+        "returned source " + added.sourceName + "/" + added.sourceUuid + " differs from the listed item");
     });
   });
 
