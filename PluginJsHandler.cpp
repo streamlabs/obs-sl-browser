@@ -445,6 +445,9 @@ void PluginJsHandler::executeApiRequest(const std::string &funcName, const std::
 		case JavascriptApi::JS_OBS_GET_OUTPUT_STATE:
 			JS_OBS_GET_OUTPUT_STATE(jsonParams, jsonReturnStr);
 			break;
+		case JavascriptApi::JS_OBS_IS_LOADED:
+			JS_OBS_IS_LOADED(jsonParams, jsonReturnStr);
+			break;
 		case JavascriptApi::JS_OBS_REPLAY_BUFFER_START:
 			JS_OBS_REPLAY_BUFFER_START(jsonParams, jsonReturnStr);
 			break;
@@ -4441,6 +4444,11 @@ void PluginJsHandler::JS_OBS_GET_OUTPUT_STATE(const json11::Json &params, std::s
 	QMainWindow *mainWindow = (QMainWindow *)obs_frontend_get_main_window();
 
 	QMetaObject::invokeMethod(mainWindow, [&out_jsonReturn]() { out_jsonReturn = ObsEvents::instance().outputState().dump(); }, Qt::BlockingQueuedConnection);
+}
+
+void PluginJsHandler::JS_OBS_IS_LOADED(const json11::Json &params, std::string &out_jsonReturn)
+{
+	out_jsonReturn = Json(Json::object({{"loaded", ObsEvents::instance().loaded()}})).dump();
 }
 
 // start, stop and save all answer once the request is made; the outcome is the outputStateChanged / replayBufferSaved event

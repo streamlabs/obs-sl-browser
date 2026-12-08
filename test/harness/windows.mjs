@@ -78,10 +78,16 @@ $all = [SltWindows]::All()
 $owned = @{}
 if ($OwnerPid -ne 0) {
 	$owned[[uint32]$OwnerPid] = $true
-	$procs = @(Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId)
+	$procs = @(Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, CreationDate)
+	$started = @{}
+	foreach ($p in $procs) { $started[[uint32]$p.ProcessId] = $p.CreationDate }
+	# Windows reuses pids, so a process whose parent exited can name an unrelated newer one; a real child starts after its parent.
 	do {
 		$grew = $false
-		foreach ($p in $procs) { if ($owned.ContainsKey([uint32]$p.ParentProcessId) -and -not $owned.ContainsKey([uint32]$p.ProcessId)) { $owned[[uint32]$p.ProcessId] = $true; $grew = $true } }
+		foreach ($p in $procs) {
+			$parent = [uint32]$p.ParentProcessId
+			if ($owned.ContainsKey($parent) -and -not $owned.ContainsKey([uint32]$p.ProcessId) -and $p.CreationDate -ge $started[$parent]) { $owned[[uint32]$p.ProcessId] = $true; $grew = $true }
+		}
 	} while ($grew)
 }
 function Test-Owned($h) { $OwnerPid -eq 0 -or $owned.ContainsKey([uint32][SltWindows]::OwnerOf($h)) }
