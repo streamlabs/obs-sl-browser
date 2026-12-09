@@ -738,7 +738,7 @@ export default {
 		});
 
 		// Libobs frees a group's items when the group dies, after its own signals are gone
-		await r.step("obs_source_destroy of a group: one sceneItemRemoved for its child, then one sourceRemoved with isGroup", async () => {
+		await r.step("obs_source_destroy of a group: one sceneItemRemoved for its child, then sourceRemoved for the group and for the child", async () => {
 			// obs also prunes the group's folder item out of EvGScene on its next draw, which is its own sceneItemRemoved
 			await clear();
 			await cdp.call("obs_source_destroy", "EvGGroup2");
@@ -748,9 +748,12 @@ export default {
 			const inGroup = evs.filter((e) => e.event === "sceneItemRemoved" && e.scene === "EvGGroup2");
 			const removed = evs.filter((e) => e.event === "sourceRemoved");
 
+			const group = removed.find((e) => e.name === "EvGGroup2");
+			const child = removed.find((e) => e.name === "EvGChild2");
+
 			if (inGroup.length !== 1 || inGroup[0].source !== "EvGChild2") return `items ${JSON.stringify(inGroup)}`;
-			if (removed.length !== 1 || removed[0].name !== "EvGGroup2" || removed[0].isGroup !== true) return `sourceRemoved ${JSON.stringify(removed)}`;
-			if (evs.indexOf(inGroup[0]) > evs.indexOf(removed[0])) return `order ${evs.map((e) => e.event).join()}`;
+			if (removed.length !== 2 || !group || group.isGroup !== true || !child || child.isGroup !== false) return `sourceRemoved ${JSON.stringify(removed)}`;
+			if (evs.indexOf(inGroup[0]) > evs.indexOf(group)) return `order ${evs.map((e) => e.event).join()}`;
 			if (evs.some((e) => !["sceneItemRemoved", "sourceRemoved"].includes(e.event))) return `other events ${JSON.stringify(evs)}`;
 		});
 
@@ -771,7 +774,7 @@ export default {
 			await sleep(SETTLE_MS);
 
 			const evs = await events();
-			const why = exactly(evs, { sceneItemRemoved: 2 });
+			const why = exactly(evs, { sceneItemRemoved: 2, sourceRemoved: 1 });
 			if (why) return why;
 
 			if (evs[0].scene !== "EvGScene" || evs[0].source !== "EvGGroup") return `folder ${JSON.stringify(evs[0])}`;
