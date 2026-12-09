@@ -189,6 +189,7 @@ void ObsEvents::start()
 	signal_handler_t *global = obs_get_signal_handler();
 	signal_handler_connect(global, "source_create", onSourceCreate, this);
 	signal_handler_connect(global, "source_remove", onSourceRemove, this);
+	signal_handler_connect(global, "source_destroy", onSourceDestroy, this);
 	signal_handler_connect(global, "source_rename", onSourceRename, this);
 	signal_handler_connect(global, "source_update", onSourceUpdate, this);
 }
@@ -204,6 +205,7 @@ void ObsEvents::stop()
 	signal_handler_t *global = obs_get_signal_handler();
 	signal_handler_disconnect(global, "source_create", onSourceCreate, this);
 	signal_handler_disconnect(global, "source_remove", onSourceRemove, this);
+	signal_handler_disconnect(global, "source_destroy", onSourceDestroy, this);
 	signal_handler_disconnect(global, "source_rename", onSourceRename, this);
 	signal_handler_disconnect(global, "source_update", onSourceUpdate, this);
 	disconnectScenes();
@@ -876,6 +878,34 @@ void ObsEvents::onSourceRemove(void *data, calldata_t *params)
 		self->dropSceneTransforms(uuid);
 		self->disconnectScene(source);
 	}
+}
+
+// Runs on libobs' destruction thread. Removed sources were reported by onSourceRemove; containers are left out because their canvas is already cleared here.
+/*static*/
+void ObsEvents::onSourceDestroy(void *data, calldata_t *params)
+{
+	auto *self = static_cast<ObsEvents *>(data);
+	obs_source_t *source = sourceFrom(params);
+
+	if (classify(source) != Kind::Source || isContainer(source) || obs_source_removed(source))
+		return;
+
+	std::lock_guard<std::mutex> sourceGrd(self->m_sourceEventMtx);
+	const std::string uuid = str(obs_source_get_uuid(source));
+	const bool send = self->enabled();
+
+	{
+		std::lock_guard<std::mutex> grd(self->m_mtx);
+		self->m_coalesced.erase("u:" + uuid);
+		if (send)
+		{
+			std::string json = Json(Json::object({{"event", "sourceRemoved"}, {"name", str(obs_source_get_name(source))}, {"uuid", uuid}, {"id", str(obs_source_get_id(source))}, {"isGroup", false}})).dump();
+			self->enqueueLocked(json);
+		}
+	}
+
+	if (send)
+		self->m_cv.notify_one();
 }
 
 /*static*/
