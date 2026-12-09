@@ -1,0 +1,55 @@
+{
+  "scene_order": [
+    {
+      "name": "Scene"
+    },
+    {
+      "name": "DtScene2"
+    }
+  ],
+  "current_scene": "Scene",
+  "current_program_scene": "Scene",
+  "name": "DetachedSources",
+  "sources": [
+    {
+      "volume": 1.0,
+      "hotkeys": {},
+      "private_settings": {},
+      "enabled": true,
+      "muted": false,
+      "versioned_id": "scene",
+      "mixers": 0,
+      "flags": 0,
+      "monitoring_type": 0,
+      "name": "Scene",
+      "settings": {
+        "items": [],
+        "id_counter": 0,
+        "custom_size": false
+      },
+      "id": "scene",
+      "balance": 0.5,
+      "sync": 0
+    },
+    {
+      "volume": 1.0,
+      "hotkeys": {},
+      "private_settings": {},
+      "enabled": true,
+      "muted": false,
+      "versioned_id": "scene",
+      "mixers": 0,
+      "flags": 0,
+      "monitoring_type": 0,
+      "name": "DtScene2",
+      "settings": {
+        "items": [],
+        "id_counter": 0,
+        "custom_size": false
+      },
+      "id": "scene",
+      "balance": 0.5,
+      "sync": 0
+    }
+  ]
+}

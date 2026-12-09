@@ -156,6 +156,8 @@ public:
 		JS_OBS_REPLAY_BUFFER_GET_SETTINGS,
 		JS_OBS_REPLAY_BUFFER_SET_DURATION,
 		JS_OBS_IS_LOADED,
+		JS_OBS_SOURCE_CREATE_DETACHED,
+		JS_OBS_SOURCE_RELEASE_DETACHED,
 	};
 
 public:
@@ -427,6 +429,20 @@ public:
 			//	Note that 'name' is also the guid of it, duplicates can't exist
 			//		Example arg1 = { "settings_jsonStr": "obs_data_get_full_json()", "audio_mixers": "obs_source_get_audio_mixers()", "deinterlace_mode": "obs_source_get_deinterlace_mode()", "deinterlace_field_order": "obs_source_get_deinterlace_field_order()" }
 			{"obs_source_create", JS_OBS_SOURCE_CREATE},
+
+			// .(@function(arg1), @id, @name, @settings_jsonStr, @appKey)
+			//	Creates the input without adding it to any scene. 'id' must be one of obs_get_available_source_types, 'appKey' is required
+			//	The plugin keeps it alive until its first obs_scene_add through this api (OBS's own Add Existing does not end the hold), obs_source_destroy, obs_source_release_detached for its appKey, or the end of the scene collection (a switch, or obs closing)
+			//	An unplaced source is listed by obs_query_all_sources and can be written to the scene collection file by obs; after a restart it is an ordinary unused source that nothing keeps alive
+			//	Error "OBS is not ready" before obsLoaded and while a scene collection switches
+			//		Example arg1 = { "uuid": "...", "settings": "obs_data_get_json()", "audio_mixers": "obs_source_get_audio_mixers()", "deinterlace_mode": "obs_source_get_deinterlace_mode()", "deinterlace_field_order": "obs_source_get_deinterlace_field_order()" } or { "error" }
+			{"obs_source_create_detached", JS_OBS_SOURCE_CREATE_DETACHED},
+
+			// .(@function(arg1), @appKey)
+			//	Stops keeping alive that app's sources made by obs_source_create_detached and not yet added to a scene. "" releases every app's
+			//	Each one that is in no scene is destroyed, which is a sourceRemoved event
+			//		Example arg1 = { "released": 1 }
+			{"obs_source_release_detached", JS_OBS_SOURCE_RELEASE_DETACHED},
 
 			// .(@function(arg1), name)
 			//	Destroys an obs source with the name provided if it exists via obs_source_remove(name)
