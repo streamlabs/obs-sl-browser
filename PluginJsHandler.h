@@ -153,6 +153,8 @@ private:
 	void JS_DUALOUTPUT_START_STREAM(const json11::Json &params, std::string &out_jsonReturn);
 	void JS_DUALOUTPUT_STOP_STREAM(const json11::Json &params, std::string &out_jsonReturn);
 	void JS_DUALOUTPUT_REMOVE_SCENE(const json11::Json &params, std::string &out_jsonReturn);
+	void JS_DUALOUTPUT_SET_SCENE_LINK(const json11::Json &params, std::string &out_jsonReturn);
+	void JS_DUALOUTPUT_GET_SCENE_LINKS(const json11::Json &params, std::string &out_jsonReturn);
 
 	std::wstring getDownloadsDir() const;
 	std::wstring getFontsDir() const;

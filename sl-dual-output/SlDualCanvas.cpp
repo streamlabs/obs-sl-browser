@@ -290,6 +290,37 @@ std::string SlDualCanvas::activeSceneName() const
 	return name ? name : std::string();
 }
 
+std::string SlDualCanvas::sceneUuid(const std::string &name) const
+{
+	for (obs_source_t *src : collectScenes(m_canvas))
+	{
+		const char *n = obs_source_get_name(src);
+		const char *uuid = obs_source_get_uuid(src);
+
+		if (n && uuid && name == n)
+			return uuid;
+	}
+
+	return std::string();
+}
+
+std::string SlDualCanvas::sceneNameByUuid(const std::string &uuid) const
+{
+	if (uuid.empty())
+		return std::string();
+
+	for (obs_source_t *src : collectScenes(m_canvas))
+	{
+		const char *u = obs_source_get_uuid(src);
+		const char *name = obs_source_get_name(src);
+
+		if (u && name && uuid == u)
+			return name;
+	}
+
+	return std::string();
+}
+
 obs_scene_t *SlDualCanvas::findSceneByName(const std::string &name) const
 {
 	for (obs_source_t *src : collectScenes(m_canvas))

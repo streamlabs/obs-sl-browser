@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -59,6 +60,9 @@ struct SlDualConfig
 	std::string transitionName = "Fade";
 	int transitionDurationMs = 300;
 	std::vector<SlDualTransitionInfo> customTransitions;
+
+	// main scene uuid -> vertical scene uuid; the vertical canvas follows the program scene through it
+	std::map<std::string, std::string> sceneLinks;
 
 	// first scene was seeded once; never seed again
 	bool seeded = false;
