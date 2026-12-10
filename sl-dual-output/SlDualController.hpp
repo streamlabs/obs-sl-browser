@@ -113,18 +113,25 @@ private: // event details
 	void ensureCanvas();
 
 private: // scene links
-	// Deferred and deduped on the program scene's uuid: SCENE_CHANGED fires for every transition stop, and for forced
-	// switches before the frontend has updated the current scene.
+	// Deferred and deduped on the on-air main scene: SCENE_CHANGED fires for every transition stop, and for forced
+	// switches before channel 0 has settled.
 	void onProgramSceneChanged();
 
-	// UI thread. destUuid is the incoming scene of a main transition that just started.
-	void onMainTransitionStarted(const std::string &destUuid);
+	// UI thread. The scene a main transition is heading to, captured when it started or stopped.
+	void onMainTransitionStarted(const std::string &destUuid, const std::string &destName);
+	void onMainTransitionStopped(const std::string &destUuid, const std::string &destName);
+
+	// Resolves a captured scene to its public main scene and follows its link, once per change of on-air scene.
+	void followOnAirScene(const std::string &uuid, const std::string &name, const char *trigger);
 
 	// Switches the vertical canvas to the scene linked to the main scene, if there is one and it is not already active.
 	void followSceneLink(const std::string &mainUuid, const char *trigger);
 	std::string linkedVerticalName(const std::string &mainUuid) const;
 	void pruneSceneLinks();
-	std::string currentProgramUuid() const;
+
+	// What main is showing: channel 0's active source, which in studio mode is not the frontend's program scene
+	// while a take is rejected or a fade from black is pending. Empty when nothing resolves to a main scene.
+	std::string currentOnAirUuid() const;
 
 	// The main canvas's channel 0 transition is hooked, since frontend transitions are private and never reach the global signals.
 	void hookMainChannel();
@@ -173,7 +180,7 @@ private:
 	bool m_restartOutputAfterCollectionChange = false;
 	// Set from STREAMING_STARTING and cleared at STOPPED, covering the window obs_frontend_streaming_active() misses.
 	bool m_mainStreamStarting = false;
-	std::string m_lastProgramUuid;
+	std::string m_lastOnAirUuid;
 	bool m_mainChannelHooked = false;
 	std::mutex m_mainTransitionMutex;
 	obs_weak_source_t *m_hookedMainTransition = nullptr;

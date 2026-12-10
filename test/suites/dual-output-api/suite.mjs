@@ -79,6 +79,9 @@ export default {
 			const attached = () => until(async () => (await cdp.call("dualoutput_getState"))?.available === true, { timeoutMs: 15000, everyMs: 100 });
 			const linksOf = async () => (await cdp.call("dualoutput_getSceneLinks")).links;
 
+			// restored in finally, so a --no-launch run keeps the collection's own link
+			const originalLink = (await linksOf())?.find((l) => l.main_scene === program)?.vertical_scene ?? "";
+
 			await cdp.call("obs_create_scene", "__slt_pl1", "vertical");
 			await cdp.call("obs_create_scene", "__slt_pl2", "vertical");
 
@@ -119,9 +122,9 @@ export default {
 					await attached();
 				}
 
-				await cdp.call("dualoutput_setSceneLink", program, "");
 				await cdp.call("dualoutput_removeScene", "__slt_pl1");
 				await cdp.call("dualoutput_removeScene", "__slt_pl2");
+				await cdp.call("dualoutput_setSceneLink", program, originalLink);
 			}
 		});
 

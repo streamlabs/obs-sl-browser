@@ -111,9 +111,9 @@ void SlDualController::ensureCanvas()
 
 		pruneSceneLinks();
 
-		// The program scene decides, so a linked one wins over the saved scene. Set before ensureScenes, which cuts without a transition.
-		const std::string programUuid = currentProgramUuid();
-		const std::string linkedName = linkedVerticalName(programUuid);
+		// The on-air scene decides, so a linked one wins over the saved scene. Set before ensureScenes, which cuts without a transition.
+		const std::string onAirUuid = currentOnAirUuid();
+		const std::string linkedName = linkedVerticalName(onAirUuid);
 
 		if (!linkedName.empty())
 		{
@@ -121,7 +121,7 @@ void SlDualController::ensureCanvas()
 			config.activeScene = linkedName;
 		}
 
-		m_lastProgramUuid = programUuid;
+		m_lastOnAirUuid = onAirUuid;
 
 		// seeds once or adopts scenes
 		canvas->ensureScenes(config);
@@ -297,8 +297,8 @@ bool SlDualController::setEnabled(bool enabled)
 		refreshTransitionUi();
 
 		// Links are followed while disabled too; this catches anything that was missed.
-		m_lastProgramUuid = currentProgramUuid();
-		followSceneLink(m_lastProgramUuid, "enable");
+		m_lastOnAirUuid = currentOnAirUuid();
+		followSceneLink(m_lastOnAirUuid, "enable");
 	}
 
 	// Releases the multitrack claim on the way out, and re-takes it on the way back in if the mode
@@ -571,18 +571,65 @@ static bool isLiveMainSceneUuid(const std::string &uuid)
 	return live;
 }
 
-std::string SlDualController::currentProgramUuid() const
+// Studio mode with duplicate scenes puts a private copy on air; it shares the original's name, which the main canvas lookup resolves to the public scene.
+static std::string resolveMainSceneUuid(const std::string &uuid, const std::string &name)
 {
-	obs_source_t *scene = obs_frontend_get_current_scene();
+	if (isLiveMainSceneUuid(uuid))
+		return uuid;
 
-	if (!scene)
+	if (name.empty())
 		return std::string();
 
-	const char *uuid = obs_source_get_uuid(scene);
-	std::string result = uuid ? uuid : "";
+	obs_canvas_t *main = obs_get_main_canvas();
+	obs_source_t *scene = main ? obs_canvas_get_source_by_name(main, name.c_str()) : nullptr;
+	const char *sceneUuid = isLiveMainScene(scene) ? obs_source_get_uuid(scene) : nullptr;
+	std::string result = sceneUuid ? sceneUuid : "";
 
 	obs_source_release(scene);
+	obs_canvas_release(main);
 	return result;
+}
+
+static void captureScene(obs_source_t *source, std::string &uuid, std::string &name)
+{
+	const char *sourceUuid = source ? obs_source_get_uuid(source) : nullptr;
+	const char *sourceName = source ? obs_source_get_name(source) : nullptr;
+
+	uuid = sourceUuid ? sourceUuid : "";
+	name = sourceName ? sourceName : "";
+}
+
+std::string SlDualController::currentOnAirUuid() const
+{
+	std::string uuid;
+	std::string name;
+
+	obs_source_t *output = obs_get_output_source(0);
+
+	if (output)
+	{
+		if (obs_source_get_type(output) == OBS_SOURCE_TYPE_TRANSITION)
+		{
+			// A fade to black has no active source, so nothing is on air to follow.
+			obs_source_t *active = obs_transition_get_active_source(output);
+
+			captureScene(active, uuid, name);
+			obs_source_release(active);
+		}
+		else
+		{
+			captureScene(output, uuid, name);
+		}
+
+		obs_source_release(output);
+	}
+	else if (obs_source_t *current = obs_frontend_get_current_scene())
+	{
+		captureScene(current, uuid, name);
+		obs_source_release(current);
+	}
+
+	return resolveMainSceneUuid(uuid, name);
 }
 
 std::string SlDualController::linkedVerticalName(const std::string &mainUuid) const
@@ -655,9 +702,9 @@ SlDualSceneLinkResult SlDualController::setSceneLink(const std::string &mainName
 	config.sceneLinks[mainUuid] = verticalUuid;
 	obs_frontend_save();
 
-	if (mainUuid == currentProgramUuid())
+	if (mainUuid == currentOnAirUuid())
 	{
-		m_lastProgramUuid = mainUuid;
+		m_lastOnAirUuid = mainUuid;
 		followSceneLink(mainUuid, "link set");
 	}
 
@@ -691,34 +738,41 @@ void SlDualController::onProgramSceneChanged()
 	if (!canvas || !canvas->valid())
 		return;
 
-	const std::string uuid = currentProgramUuid();
+	const std::string uuid = currentOnAirUuid();
 
-	if (uuid.empty() || uuid == m_lastProgramUuid)
+	if (uuid.empty() || uuid == m_lastOnAirUuid)
 		return;
 
-	m_lastProgramUuid = uuid;
+	m_lastOnAirUuid = uuid;
 	followSceneLink(uuid, "scene change");
 }
 
-void SlDualController::onMainTransitionStarted(const std::string &destUuid)
+void SlDualController::onMainTransitionStarted(const std::string &destUuid, const std::string &destName)
+{
+	// A T-bar drag moves the transition by hand; the vertical switch waits for the drag to complete.
+	if (obs_frontend_preview_program_mode_active() && obs_frontend_get_tbar_position() > 0)
+		return;
+
+	followOnAirScene(destUuid, destName, "transition start");
+}
+
+void SlDualController::onMainTransitionStopped(const std::string &destUuid, const std::string &destName)
+{
+	followOnAirScene(destUuid, destName, "transition stop");
+}
+
+void SlDualController::followOnAirScene(const std::string &uuid, const std::string &name, const char *trigger)
 {
 	if (!canvas || !canvas->valid())
 		return;
 
-	const bool studioMode = obs_frontend_preview_program_mode_active();
+	const std::string target = resolveMainSceneUuid(uuid, name);
 
-	// A T-bar drag moves the transition by hand; the vertical switch waits for the drag to complete.
-	if (studioMode && obs_frontend_get_tbar_position() > 0)
+	if (target.empty() || target == m_lastOnAirUuid)
 		return;
 
-	// In studio mode the incoming source can be a private duplicate of the scene taken to program, which has no link.
-	const std::string target = studioMode ? currentProgramUuid() : destUuid;
-
-	if (!isLiveMainSceneUuid(target) || target == m_lastProgramUuid)
-		return;
-
-	m_lastProgramUuid = target;
-	followSceneLink(target, "transition start");
+	m_lastOnAirUuid = target;
+	followSceneLink(target, trigger);
 }
 
 void SlDualController::hookMainChannel()
@@ -797,7 +851,7 @@ void SlDualController::onMainChannelChange(void *data, calldata_t *params)
 	controller->rehookMainTransition(source);
 }
 
-// Any thread. Everything but the destination uuid is read on the UI thread.
+// Any thread. The scene is captured here, since the transition may have moved on by the time the UI thread runs.
 void SlDualController::onMainTransitionStart(void *, calldata_t *params)
 {
 	obs_source_t *transition = static_cast<obs_source_t *>(calldata_ptr(params, "source"));
@@ -807,9 +861,10 @@ void SlDualController::onMainTransitionStart(void *, calldata_t *params)
 	if (!destination)
 		return;
 
-	const char *uuid = obs_source_get_uuid(destination);
-	std::string destUuid = uuid ? uuid : "";
+	std::string destUuid;
+	std::string destName;
 
+	captureScene(destination, destUuid, destName);
 	obs_source_release(destination);
 
 	if (!qApp)
@@ -817,24 +872,37 @@ void SlDualController::onMainTransitionStart(void *, calldata_t *params)
 
 	QMetaObject::invokeMethod(
 		qApp,
-		[destUuid]() {
+		[destUuid, destName]() {
 			if (SlDualController *controller = SlDualOutput::instance().m_controller.get())
-				controller->onMainTransitionStarted(destUuid);
+				controller->onMainTransitionStarted(destUuid, destName);
 		},
 		Qt::QueuedConnection);
 }
 
 // Also fires when a T-bar drag is cancelled, which emits neither SCENE_CHANGED nor a transition stop event.
-void SlDualController::onMainTransitionStop(void *, calldata_t *)
+void SlDualController::onMainTransitionStop(void *, calldata_t *params)
 {
+	obs_source_t *transition = static_cast<obs_source_t *>(calldata_ptr(params, "source"));
+	obs_source_t *active = obs_transition_get_active_source(transition);
+
+	// Faded to black: the vertical canvas stays where it is.
+	if (!active)
+		return;
+
+	std::string destUuid;
+	std::string destName;
+
+	captureScene(active, destUuid, destName);
+	obs_source_release(active);
+
 	if (!qApp)
 		return;
 
 	QMetaObject::invokeMethod(
 		qApp,
-		[]() {
+		[destUuid, destName]() {
 			if (SlDualController *controller = SlDualOutput::instance().m_controller.get())
-				controller->onProgramSceneChanged();
+				controller->onMainTransitionStopped(destUuid, destName);
 		},
 		Qt::QueuedConnection);
 }
