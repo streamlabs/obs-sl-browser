@@ -8,6 +8,22 @@
 
 class SlDualController;
 
+struct SlDualResolvedSceneLink
+{
+	std::string mainName;
+	std::string mainUuid;
+	std::string verticalName;
+	std::string verticalUuid;
+};
+
+enum class SlDualSceneLinkResult
+{
+	Ok,
+	Unavailable,
+	MainNotFound,
+	VerticalNotFound,
+};
+
 // Forward declared rather than pulled from obs.h: below the canvas API floor obs.h has no obs_canvas_t at all,
 //	and this header still has to compile there for the stub build. Identical to obs_canvas_t where it does exist.
 struct obs_canvas;
@@ -45,6 +61,12 @@ public: // control surface, UI thread only
 	bool sceneSetActive(const std::string &name);
 	std::string activeSceneName() const;
 	std::vector<std::string> sceneNames() const;
+
+	// An empty vertical name removes the main scene's link. Linking the scene on program switches the vertical canvas at once.
+	SlDualSceneLinkResult setSceneLink(const std::string &mainName, const std::string &verticalName);
+
+	// Links whose two scenes both still exist.
+	std::vector<SlDualResolvedSceneLink> sceneLinks() const;
 
 	SlDualConfig config() const;
 	bool applyConfig(const SlDualConfig &next);

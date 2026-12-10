@@ -5,12 +5,15 @@
 // The SlDualOutput facade creates one of these in initialize() and destroys it in shutdown().
 
 #include "SlDualConfig.hpp"
+#include "SlDualOutput.hpp"
 
 #include <obs.h>
 #include <obs-frontend-api.h>
 
 #include <memory>
+#include <mutex>
 #include <string>
+#include <vector>
 
 class SlDualCanvas;
 class SlDualStreamOutput;
@@ -67,6 +70,10 @@ public: // actions, UI thread (dock / editor / settings dialog)
 	bool sceneRemove(const std::string &name);
 	bool sceneRenameActive(const std::string &name);
 
+	// An empty vertical name removes the link. Linking the scene on program follows it at once; unlinking never switches.
+	SlDualSceneLinkResult setSceneLink(const std::string &mainName, const std::string &verticalName);
+	std::vector<SlDualResolvedSceneLink> resolvedSceneLinks() const;
+
 	// Gates the docks and streaming; the canvas stays registered so its scenes persist.
 	// False when a disable is refused because an enhanced-broadcasting main stream is carrying the canvas.
 	bool setEnabled(bool enabled);
@@ -105,6 +112,31 @@ private: // event details
 	// Safe to call repeatedly; used at init, FINISHED_LOADING and collection changes, since the frontend owns canvas lifetime per collection.
 	void ensureCanvas();
 
+private: // scene links
+	// Deferred and deduped on the program scene's uuid: SCENE_CHANGED fires for every transition stop, and for forced
+	// switches before the frontend has updated the current scene.
+	void onProgramSceneChanged();
+
+	// UI thread. destUuid is the incoming scene of a main transition that just started.
+	void onMainTransitionStarted(const std::string &destUuid);
+
+	// Switches the vertical canvas to the scene linked to the main scene, if there is one and it is not already active.
+	void followSceneLink(const std::string &mainUuid, const char *trigger);
+	std::string linkedVerticalName(const std::string &mainUuid) const;
+	void pruneSceneLinks();
+	std::string currentProgramUuid() const;
+
+	// The main canvas's channel 0 transition is hooked, since frontend transitions are private and never reach the global signals.
+	void hookMainChannel();
+	void unhookMainChannel();
+
+	// m_mainTransitionMutex held.
+	void rehookMainTransition(obs_source_t *transition);
+
+	static void onMainChannelChange(void *data, calldata_t *params);
+	static void onMainTransitionStart(void *data, calldata_t *params);
+	static void onMainTransitionStop(void *data, calldata_t *params);
+
 private: // persistence (scene collection, key "sl-dual-output")
 	obs_data_t *buildSaveData() const;
 	void applyLoadedData(obs_data_t *data);
@@ -141,4 +173,8 @@ private:
 	bool m_restartOutputAfterCollectionChange = false;
 	// Set from STREAMING_STARTING and cleared at STOPPED, covering the window obs_frontend_streaming_active() misses.
 	bool m_mainStreamStarting = false;
+	std::string m_lastProgramUuid;
+	bool m_mainChannelHooked = false;
+	std::mutex m_mainTransitionMutex;
+	obs_weak_source_t *m_hookedMainTransition = nullptr;
 };
