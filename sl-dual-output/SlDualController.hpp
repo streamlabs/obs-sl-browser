@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 class SlDualCanvas;
@@ -117,9 +118,12 @@ private: // scene links
 	// switches before channel 0 has settled.
 	void onProgramSceneChanged();
 
-	// UI thread. The scene a main transition is heading to, captured when it started or stopped.
+	// UI thread. The start path follows the destination captured when the transition began; the stop path reads the settled channel.
 	void onMainTransitionStarted(const std::string &destUuid, const std::string &destName);
-	void onMainTransitionStopped(const std::string &destUuid, const std::string &destName);
+	void onMainTransitionStopped();
+
+	// Maps a captured scene to its public main scene UUID; empty if there is none.
+	std::string resolveMainSceneUuid(const std::string &uuid, const std::string &name) const;
 
 	// Resolves a captured scene to its public main scene and follows its link, once per change of on-air scene.
 	void followOnAirScene(const std::string &uuid, const std::string &name, const char *trigger);
@@ -181,6 +185,8 @@ private:
 	// Set from STREAMING_STARTING and cleared at STOPPED, covering the window obs_frontend_streaming_active() misses.
 	bool m_mainStreamStarting = false;
 	std::string m_lastOnAirUuid;
+	// Private studio-mode copy UUID -> public scene UUID, so a renamed original still resolves.
+	mutable std::unordered_map<std::string, std::string> m_privateScenePublicUuid;
 	bool m_mainChannelHooked = false;
 	std::mutex m_mainTransitionMutex;
 	obs_weak_source_t *m_hookedMainTransition = nullptr;

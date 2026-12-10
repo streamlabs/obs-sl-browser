@@ -554,6 +554,14 @@ static bool isLiveMainScene(obs_source_t *source)
 	obs_canvas_t *main = obs_get_main_canvas();
 	bool isMain = owner && owner == main;
 
+	// Studio mode's private duplicates also claim the main canvas, but only the public scene is found by name.
+	if (isMain)
+	{
+		obs_source_t *named = obs_canvas_get_source_by_name(main, obs_source_get_name(source));
+		isMain = named == source;
+		obs_source_release(named);
+	}
+
 	obs_canvas_release(owner);
 	obs_canvas_release(main);
 	return isMain;
@@ -571,11 +579,22 @@ static bool isLiveMainSceneUuid(const std::string &uuid)
 	return live;
 }
 
-// Studio mode with duplicate scenes puts a private copy on air; it shares the original's name, which the main canvas lookup resolves to the public scene.
-static std::string resolveMainSceneUuid(const std::string &uuid, const std::string &name)
+// Studio mode with duplicate scenes puts a private copy on air. It is named after the original, so it maps back by name;
+// the mapping is remembered because renaming the original leaves the copy with the old name.
+std::string SlDualController::resolveMainSceneUuid(const std::string &uuid, const std::string &name) const
 {
 	if (isLiveMainSceneUuid(uuid))
 		return uuid;
+
+	auto known = m_privateScenePublicUuid.find(uuid);
+
+	if (known != m_privateScenePublicUuid.end())
+	{
+		if (isLiveMainSceneUuid(known->second))
+			return known->second;
+
+		m_privateScenePublicUuid.erase(known);
+	}
 
 	if (name.empty())
 		return std::string();
@@ -587,6 +606,10 @@ static std::string resolveMainSceneUuid(const std::string &uuid, const std::stri
 
 	obs_source_release(scene);
 	obs_canvas_release(main);
+
+	if (!result.empty() && !uuid.empty())
+		m_privateScenePublicUuid[uuid] = result;
+
 	return result;
 }
 
@@ -756,9 +779,10 @@ void SlDualController::onMainTransitionStarted(const std::string &destUuid, cons
 	followOnAirScene(destUuid, destName, "transition start");
 }
 
-void SlDualController::onMainTransitionStopped(const std::string &destUuid, const std::string &destName)
+void SlDualController::onMainTransitionStopped()
 {
-	followOnAirScene(destUuid, destName, "transition stop");
+	// Read the settled channel: transition_stop fires before a cancelled T-bar drag resets to its source scene.
+	followOnAirScene(currentOnAirUuid(), std::string(), "transition stop");
 }
 
 void SlDualController::followOnAirScene(const std::string &uuid, const std::string &name, const char *trigger)
@@ -879,30 +903,17 @@ void SlDualController::onMainTransitionStart(void *, calldata_t *params)
 		Qt::QueuedConnection);
 }
 
-// Also fires when a T-bar drag is cancelled, which emits neither SCENE_CHANGED nor a transition stop event.
-void SlDualController::onMainTransitionStop(void *, calldata_t *params)
+// Also fires when a T-bar drag is cancelled, which emits no SCENE_CHANGED.
+void SlDualController::onMainTransitionStop(void *, calldata_t *)
 {
-	obs_source_t *transition = static_cast<obs_source_t *>(calldata_ptr(params, "source"));
-	obs_source_t *active = obs_transition_get_active_source(transition);
-
-	// Faded to black: the vertical canvas stays where it is.
-	if (!active)
-		return;
-
-	std::string destUuid;
-	std::string destName;
-
-	captureScene(active, destUuid, destName);
-	obs_source_release(active);
-
 	if (!qApp)
 		return;
 
 	QMetaObject::invokeMethod(
 		qApp,
-		[destUuid, destName]() {
+		[]() {
 			if (SlDualController *controller = SlDualOutput::instance().m_controller.get())
-				controller->onMainTransitionStopped(destUuid, destName);
+				controller->onMainTransitionStopped();
 		},
 		Qt::QueuedConnection);
 }
@@ -980,6 +991,7 @@ void SlDualController::onCollectionChanging()
 {
 	// The frontend is about to destroy its canvases and this collection's scenes.
 	// Stop the output hard, quiesce the preview, drop canvas refs.
+	m_privateScenePublicUuid.clear();
 	// Read once: the two decisions below are not the same question. Anything not Idle has to be
 	// stopped before its canvas goes away, but Stopping must not come back afterwards - the user
 	// already asked for it to stop, and restarting it here would override that.
