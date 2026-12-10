@@ -325,6 +325,11 @@
       return call("dualoutput_getState");
     }).then(function (s) {
       ctx.enabledBefore = checkOk(s, "getState").enabled;
+      return getLinks();
+    }).then(function (links) {
+      ctx.linksBefore = {};
+      ctx.linksBefore[ctx.h1] = (linkFor(links, ctx.h1) || {}).vertical_scene || "";
+      ctx.linksBefore[ctx.h2] = (linkFor(links, ctx.h2) || {}).vertical_scene || "";
       return call("obs_create_scene", ctx.lv1, V);
     }).then(function (r) {
       checkOk(r, "create " + ctx.lv1);
@@ -882,13 +887,13 @@
 
       // Links first, so putting main back below cannot move the vertical canvas.
       if (!ctx.h1) return null;
-      return restore("scene links", call("dualoutput_setSceneLink", ctx.h1, "")).then(function () {
-        return restore("scene links", call("dualoutput_setSceneLink", ctx.h2, ""));
+      return restore("scene links", call("dualoutput_setSceneLink", ctx.h1, ctx.linksBefore ? ctx.linksBefore[ctx.h1] : "")).then(function () {
+        return restore("scene links", call("dualoutput_setSceneLink", ctx.h2, ctx.linksBefore ? ctx.linksBefore[ctx.h2] : ""));
       }).then(function () {
         return restore("main scene", call("obs_set_current_scene", ctx.programBefore));
       });
     }).then(function () {
-      return ctx.enabledBefore ? restore("enabled", call("dualoutput_setEnabled", true)) : null;
+      return typeof ctx.enabledBefore === "boolean" ? restore("enabled", call("dualoutput_setEnabled", ctx.enabledBefore)) : null;
     }).then(function () {
       return call("obs_enum_scenes", V);
     }).then(function (list) {

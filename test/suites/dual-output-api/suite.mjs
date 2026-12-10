@@ -112,6 +112,13 @@ export default {
 			}
 			finally
 			{
+				if ((await cdp.call("obs_get_current_scene_collection")).name !== original)
+				{
+					await cdp.call("obs_set_current_scene_collection", original);
+					await sleep(SETTLE_MS);
+					await attached();
+				}
+
 				await cdp.call("dualoutput_setSceneLink", program, "");
 				await cdp.call("dualoutput_removeScene", "__slt_pl1");
 				await cdp.call("dualoutput_removeScene", "__slt_pl2");
