@@ -217,9 +217,9 @@ void PluginJsHandler::start()
 
 void PluginJsHandler::stop()
 {
-	m_running = false;
-
-	signal_handler_disconnect(obs_get_signal_handler(), "source_remove", onDetachedSourceRemove, this);
+	// stop() runs again from the destructor after obs_shutdown(), when the signal handler is gone.
+	if (m_running.exchange(false))
+		signal_handler_disconnect(obs_get_signal_handler(), "source_remove", onDetachedSourceRemove, this);
 
 	if (m_workerThread.joinable())
 		m_workerThread.join();
