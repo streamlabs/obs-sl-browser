@@ -51,7 +51,8 @@
       "dualoutput_getState", "dualoutput_setEnabled", "dualoutput_setCanvasSize",
       "dualoutput_setOutputMode", "dualoutput_setStreamSettings",
       "dualoutput_getStreamSettings", "dualoutput_startStream",
-      "dualoutput_stopStream", "dualoutput_removeScene"
+      "dualoutput_stopStream", "dualoutput_removeScene",
+      "dualoutput_setSceneLink", "dualoutput_getSceneLinks"
     ];
     var missing = expected.filter(function (n) { return typeof window.slabsGlobal[n] !== "function"; });
     check(missing.length === 0, "not exposed: " + missing.join(", "));
@@ -242,6 +243,399 @@
       checkOk(s, "getState after resize");
       check(s.canvas.width === w && s.canvas.height === h,
         "getState reports " + s.canvas.width + "x" + s.canvas.height + ", expected " + w + "x" + h);
+    });
+  });
+
+  /* ------------------------------------------------------ scene links --- */
+
+  /* The fixture collection gives main a 2000 ms Fade, so a main switch is still running long after
+     the vertical canvas (300 ms) could have finished. Anything that waits for vertical to follow
+     main is therefore measuring the start of the main transition, not its end. */
+
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+  function activeVertical() {
+    return call("dualoutput_getState").then(function (s) { return checkOk(s, "getState").active_scene; });
+  }
+
+  /* Milliseconds until the vertical canvas reports `name` as its active scene, or -1. */
+  function waitActive(name, budgetMs) {
+    var t0 = Date.now();
+
+    function poll() {
+      return activeVertical().then(function (active) {
+        if (active === name) return Date.now() - t0;
+        if (Date.now() - t0 >= budgetMs) return -1;
+        return sleep(50).then(poll);
+      });
+    }
+
+    return poll();
+  }
+
+  function setMain(name) {
+    return call("obs_set_current_scene", name).then(function (r) { checkOk(r, "set main scene " + name); });
+  }
+
+  function setVertical(name) {
+    return call("obs_set_current_scene", name, V).then(function (r) { checkOk(r, "set vertical scene " + name); });
+  }
+
+  function link(main, vertical) {
+    return call("dualoutput_setSceneLink", main, vertical).then(function (r) { return checkOk(r, "setSceneLink(" + main + ", " + vertical + ")"); });
+  }
+
+  function getLinks() {
+    return call("dualoutput_getSceneLinks").then(function (r) { return checkOk(r, "getSceneLinks").links; });
+  }
+
+  function linkFor(links, main) {
+    return links.filter(function (l) { return l.main_scene === main; })[0];
+  }
+
+  function unlinkAll(ctx) {
+    return link(ctx.h1, "").then(function () { return link(ctx.h2, ""); });
+  }
+
+  /* Both canvases on a known scene with no links in play, so the next step starts from rest. */
+  function prepare(ctx, main, vertical) {
+    return unlinkAll(ctx).then(function () {
+      return setMain(main);
+    }).then(function () {
+      return sleep(300);
+    }).then(function () {
+      return setVertical(vertical);
+    }).then(function () {
+      return waitActive(vertical, 2000);
+    }).then(function (ms) {
+      check(ms >= 0, "could not put the vertical canvas on " + vertical);
+    });
+  }
+
+  test("scene links: setup", function (ctx) {
+    check(ctx.mainScenesBefore.length >= 2, "the collection needs two main scenes, found " + ctx.mainScenesBefore.length);
+    ctx.lv1 = PREFIX + "lv1";
+    ctx.lv2 = PREFIX + "lv2";
+
+    return call("obs_get_current_scene").then(function (r) {
+      ctx.programBefore = checkOk(r, "current main scene").name;
+      ctx.h1 = ctx.programBefore;
+      ctx.h2 = ctx.mainScenesBefore.filter(function (n) { return n !== ctx.h1; })[0];
+      check(!!ctx.h2, "no second main scene to link");
+      return call("dualoutput_getState");
+    }).then(function (s) {
+      ctx.enabledBefore = checkOk(s, "getState").enabled;
+      return getLinks();
+    }).then(function (links) {
+      ctx.linksBefore = {};
+      ctx.linksBefore[ctx.h1] = (linkFor(links, ctx.h1) || {}).vertical_scene || "";
+      ctx.linksBefore[ctx.h2] = (linkFor(links, ctx.h2) || {}).vertical_scene || "";
+      return call("obs_create_scene", ctx.lv1, V);
+    }).then(function (r) {
+      checkOk(r, "create " + ctx.lv1);
+      return call("obs_create_scene", ctx.lv2, V);
+    }).then(function (r) {
+      checkOk(r, "create " + ctx.lv2);
+    });
+  });
+
+  // 1
+  test("a link is stored and reported by getSceneLinks and getState", function (ctx) {
+    return link(ctx.h2, ctx.lv1).then(function () {
+      return getLinks();
+    }).then(function (links) {
+      var l = linkFor(links, ctx.h2);
+      check(!!l, "the link is not listed: " + JSON.stringify(links));
+      check(l.vertical_scene === ctx.lv1, "linked to " + l.vertical_scene + ", expected " + ctx.lv1);
+      check(!!l.main_uuid && !!l.vertical_uuid && l.main_uuid !== l.vertical_uuid, "uuids missing: " + JSON.stringify(l));
+      return call("dualoutput_getState");
+    }).then(function (s) {
+      checkOk(s, "getState");
+      check(Array.isArray(s.scene_links), "getState has no scene_links array");
+      check(!!linkFor(s.scene_links, ctx.h2), "getState.scene_links does not list the link");
+    });
+  });
+
+  // 2
+  test("linking the scene on program switches the vertical canvas at once", function (ctx) {
+    return prepare(ctx, ctx.h1, ctx.lv2).then(function () {
+      return link(ctx.h1, ctx.lv1);
+    }).then(function () {
+      return waitActive(ctx.lv1, 5000);
+    }).then(function (ms) {
+      check(ms >= 0, "the vertical canvas did not move to the link of the scene on program");
+    });
+  });
+
+  // 3
+  test("unlinking never switches the vertical canvas", function (ctx) {
+    return prepare(ctx, ctx.h1, ctx.lv2).then(function () {
+      return link(ctx.h1, ctx.lv1);
+    }).then(function () {
+      return waitActive(ctx.lv1, 5000);
+    }).then(function () {
+      return setVertical(ctx.lv2);
+    }).then(function () {
+      return link(ctx.h1, "");
+    }).then(function () {
+      return sleep(500);
+    }).then(function () {
+      return activeVertical();
+    }).then(function (active) {
+      check(active === ctx.lv2, "unlinking moved the vertical canvas to " + active);
+      return getLinks();
+    }).then(function (links) {
+      check(!linkFor(links, ctx.h1), "the removed link is still listed");
+    });
+  });
+
+  // 4
+  test("setting a link replaces the previous one and an empty name removes only that one", function (ctx) {
+    return unlinkAll(ctx).then(function () {
+      return link(ctx.h2, ctx.lv1);
+    }).then(function () {
+      return link(ctx.h2, ctx.lv2);
+    }).then(function () {
+      return link(ctx.h1, ctx.lv1);
+    }).then(function () {
+      return getLinks();
+    }).then(function (links) {
+      var mine = links.filter(function (l) { return l.main_scene === ctx.h2; });
+      check(mine.length === 1 && mine[0].vertical_scene === ctx.lv2, "expected one link " + ctx.h2 + " -> " + ctx.lv2 + ", got " + JSON.stringify(mine));
+      return link(ctx.h2, "");
+    }).then(function () {
+      return getLinks();
+    }).then(function (links) {
+      check(!linkFor(links, ctx.h2), "the link was not removed");
+      check(!!linkFor(links, ctx.h1), "removing one link removed another");
+    });
+  });
+
+  // 5
+  test("several main scenes may share one vertical scene", function (ctx) {
+    return unlinkAll(ctx).then(function () {
+      return link(ctx.h1, ctx.lv2);
+    }).then(function () {
+      return link(ctx.h2, ctx.lv2);
+    }).then(function () {
+      return getLinks();
+    }).then(function (links) {
+      var a = linkFor(links, ctx.h1);
+      var b = linkFor(links, ctx.h2);
+      check(a && b && a.vertical_scene === ctx.lv2 && b.vertical_scene === ctx.lv2, "both links should name " + ctx.lv2 + ": " + JSON.stringify(links));
+    });
+  });
+
+  // 6
+  test("a bad link request is refused and changes nothing", function (ctx) {
+    var before;
+
+    return unlinkAll(ctx).then(function () {
+      return link(ctx.h1, ctx.lv1);
+    }).then(function () {
+      return getLinks();
+    }).then(function (links) {
+      before = JSON.stringify(links);
+      return call("dualoutput_setSceneLink", PREFIX + "nope", ctx.lv1);
+    }).then(function (r) {
+      check(typeof r.error === "string" && r.error.indexOf("main-canvas scene") !== -1, "unknown main scene: " + JSON.stringify(r));
+      return call("dualoutput_setSceneLink", ctx.h2, PREFIX + "nope");
+    }).then(function (r) {
+      check(typeof r.error === "string" && r.error.indexOf("vertical scene") !== -1, "unknown vertical scene: " + JSON.stringify(r));
+      // exists only on the vertical canvas, so it is not a main scene
+      return call("dualoutput_setSceneLink", ctx.lv1, ctx.lv2);
+    }).then(function (r) {
+      check(!!r.error, "a vertical-only scene was accepted as the main side: " + JSON.stringify(r));
+      return call("dualoutput_setSceneLink", ctx.h2);
+    }).then(function (r) {
+      check(!!r.error, "a missing second scene name was accepted: " + JSON.stringify(r));
+      return call("dualoutput_setSceneLink", "", ctx.lv1);
+    }).then(function (r) {
+      check(!!r.error, "an empty main scene name was accepted: " + JSON.stringify(r));
+      return getLinks();
+    }).then(function (links) {
+      check(JSON.stringify(links) === before, "a refused request changed the links");
+    });
+  });
+
+  // 7
+  test("an unlinked main scene leaves the vertical canvas alone", function (ctx) {
+    return prepare(ctx, ctx.h1, ctx.lv2).then(function () {
+      return link(ctx.h1, ctx.lv1);
+    }).then(function () {
+      return setVertical(ctx.lv2);
+    }).then(function () {
+      return setMain(ctx.h2);
+    }).then(function () {
+      return sleep(1000);
+    }).then(function () {
+      return activeVertical();
+    }).then(function (active) {
+      check(active === ctx.lv2, "switching to an unlinked scene moved the vertical canvas to " + active);
+    });
+  });
+
+  // 8
+  test("switching main to a linked scene moves the vertical canvas", function (ctx) {
+    return prepare(ctx, ctx.h2, ctx.lv2).then(function () {
+      return link(ctx.h1, ctx.lv1);
+    }).then(function () {
+      return setMain(ctx.h1);
+    }).then(function () {
+      return waitActive(ctx.lv1, 5000);
+    }).then(function (ms) {
+      check(ms >= 0, "the vertical canvas did not follow the main switch");
+    });
+  });
+
+  // 9
+  test("deleting either scene drops the link", function (ctx) {
+    var lm = PREFIX + "lm";
+    var lv = PREFIX + "lv3";
+
+    return call("obs_create_scene", lm).then(function (r) {
+      checkOk(r, "create main scene");
+      return call("obs_create_scene", lv, V);
+    }).then(function (r) {
+      checkOk(r, "create vertical scene");
+      return link(lm, ctx.lv1);
+    }).then(function () {
+      return link(ctx.h2, lv);
+    }).then(function () {
+      return getLinks();
+    }).then(function (links) {
+      check(!!linkFor(links, lm) && !!linkFor(links, ctx.h2), "setup links missing: " + JSON.stringify(links));
+      return call("obs_source_destroy", lm);
+    }).then(function (r) {
+      checkOk(r, "destroy main scene");
+      return call("dualoutput_removeScene", lv);
+    }).then(function (r) {
+      checkOk(r, "remove vertical scene");
+      return getLinks();
+    }).then(function (links) {
+      check(!linkFor(links, lm), "the link of the deleted main scene is still listed");
+      check(!linkFor(links, ctx.h2), "the link to the deleted vertical scene is still listed");
+    });
+  });
+
+  // 10
+  test("disabling, switching and enabling keeps the vertical canvas in line", function (ctx) {
+    return prepare(ctx, ctx.h1, ctx.lv1).then(function () {
+      return link(ctx.h1, ctx.lv1);
+    }).then(function () {
+      return link(ctx.h2, ctx.lv2);
+    }).then(function () {
+      return call("dualoutput_setEnabled", false);
+    }).then(function (r) {
+      checkOk(r, "disable");
+      return setMain(ctx.h2);
+    }).then(function () {
+      return waitActive(ctx.lv2, 5000);
+    }).then(function (ms) {
+      check(ms >= 0, "links stopped being followed while dual output was disabled");
+      return setMain(ctx.h1);
+    }).then(function () {
+      return waitActive(ctx.lv1, 5000);
+    }).then(function () {
+      return setVertical(ctx.lv2);
+    }).then(function () {
+      return call("dualoutput_setEnabled", true);
+    }).then(function (r) {
+      checkOk(r, "enable");
+      return waitActive(ctx.lv1, 5000);
+    }).then(function (ms) {
+      check(ms >= 0, "enabling did not bring the vertical canvas in line with the program scene's link");
+    });
+  });
+
+  // 11
+  test("a main scene that shares its name with a vertical scene links by canvas", function (ctx) {
+    var shared = ctx.sceneSharedMain;
+
+    return link(shared, ctx.lv1).then(function () {
+      return getLinks();
+    }).then(function (links) {
+      var l = linkFor(links, shared);
+      check(!!l && l.vertical_scene === ctx.lv1, "the shared-name main scene did not link: " + JSON.stringify(links));
+      return link(shared, "");
+    });
+  });
+
+  // 12
+  test("a manual vertical change sticks until main changes scene", function (ctx) {
+    return prepare(ctx, ctx.h1, ctx.lv2).then(function () {
+      return link(ctx.h1, ctx.lv1);
+    }).then(function () {
+      return link(ctx.h2, ctx.lv2);
+    }).then(function () {
+      return waitActive(ctx.lv1, 5000);
+    }).then(function (ms) {
+      check(ms >= 0, "linking the program scene did not switch");
+      return setVertical(ctx.lv2);
+    }).then(function () {
+      return sleep(800);
+    }).then(function () {
+      return activeVertical();
+    }).then(function (active) {
+      check(active === ctx.lv2, "the manual change was undone: " + active);
+      return setMain(ctx.h2);
+    }).then(function () {
+      return sleep(300);
+    }).then(function () {
+      return setMain(ctx.h1);
+    }).then(function () {
+      return waitActive(ctx.lv1, 5000);
+    }).then(function (ms) {
+      check(ms >= 0, "main changing scene did not bring the link back");
+    });
+  });
+
+  // 13
+  test("the vertical canvas starts switching with the main transition", function (ctx) {
+    var t0;
+
+    return prepare(ctx, ctx.h2, ctx.lv2).then(function () {
+      return link(ctx.h1, ctx.lv1);
+    }).then(function () {
+      return link(ctx.h2, ctx.lv2);
+    }).then(function () {
+      // main has to be idle, or this would retarget a running transition and be reconciled instead of started
+      return sleep(2500);
+    }).then(function () {
+      t0 = Date.now();
+      return setMain(ctx.h1);
+    }).then(function () {
+      return waitActive(ctx.lv1, 1000 - (Date.now() - t0));
+    }).then(function (ms) {
+      /* main fades for 2000 ms, so only a switch that begins with the transition can land inside
+         the first second; following at the end of it (SCENE_CHANGED alone) could not */
+      check(ms >= 0 && Date.now() - t0 < 1000, "the vertical canvas did not switch within 1000 ms of a 2000 ms main transition");
+    });
+  });
+
+  // 14
+  test("rapid main switches leave the vertical canvas on the last link", function (ctx) {
+    return prepare(ctx, ctx.h2, ctx.lv2).then(function () {
+      return link(ctx.h1, ctx.lv1);
+    }).then(function () {
+      return link(ctx.h2, ctx.lv2);
+    }).then(function () {
+      return sleep(2500);
+    }).then(function () {
+      return setMain(ctx.h1);
+    }).then(function () {
+      return sleep(200);
+    }).then(function () {
+      return setMain(ctx.h2);
+    }).then(function () {
+      return waitActive(ctx.lv2, 2000);
+    }).then(function (ms) {
+      check(ms >= 0, "the vertical canvas did not end on " + ctx.lv2 + " right after the second switch");
+      return sleep(800);
+    }).then(function () {
+      return activeVertical();
+    }).then(function (active) {
+      check(active === ctx.lv2, "the vertical canvas drifted to " + active + " after settling");
     });
   });
 
@@ -490,6 +884,17 @@
       return waitForIdle(8000);
     }).then(function (idle) {
       if (!idle) problems.push("the output never reached idle, so the restores below were made against a live one");
+
+      // Links first, so putting main back below cannot move the vertical canvas.
+      if (!ctx.h1) return null;
+      return restore("scene links", call("dualoutput_setSceneLink", ctx.h1, ctx.linksBefore ? ctx.linksBefore[ctx.h1] : "")).then(function () {
+        return restore("scene links", call("dualoutput_setSceneLink", ctx.h2, ctx.linksBefore ? ctx.linksBefore[ctx.h2] : ""));
+      }).then(function () {
+        return restore("main scene", call("obs_set_current_scene", ctx.programBefore));
+      });
+    }).then(function () {
+      return typeof ctx.enabledBefore === "boolean" ? restore("enabled", call("dualoutput_setEnabled", ctx.enabledBefore)) : null;
+    }).then(function () {
       return call("obs_enum_scenes", V);
     }).then(function (list) {
       var doomed = names(list).filter(function (n) { return n.indexOf(PREFIX) === 0; });
