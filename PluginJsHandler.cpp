@@ -148,6 +148,9 @@ PluginJsHandler::~PluginJsHandler()
 {
 	stop();
 
+	if (!m_detached.empty())
+		blog(LOG_WARNING, "[sl-browser] %zu detached sources still held at unload", m_detached.size());
+
 	if (m_childJob)
 		CloseHandle(m_childJob);
 
@@ -208,11 +211,15 @@ void PluginJsHandler::start()
 	m_uiHeartbeatTimer->start(1000);
 
 	m_freezeCheckThread = std::thread(&PluginJsHandler::freezeCheckThread, this);
+
+	signal_handler_connect(obs_get_signal_handler(), "source_remove", onDetachedSourceRemove, this);
 }
 
 void PluginJsHandler::stop()
 {
-	m_running = false;
+	// stop() runs again from the destructor after obs_shutdown(), when the signal handler is gone.
+	if (m_running.exchange(false))
+		signal_handler_disconnect(obs_get_signal_handler(), "source_remove", onDetachedSourceRemove, this);
 
 	if (m_workerThread.joinable())
 		m_workerThread.join();
@@ -415,12 +422,24 @@ void PluginJsHandler::executeApiRequest(const std::string &funcName, const std::
 		case JavascriptApi::JS_DUALOUTPUT_START_STREAM: JS_DUALOUTPUT_START_STREAM(jsonParams,jsonReturnStr); break;
 		case JavascriptApi::JS_DUALOUTPUT_STOP_STREAM: JS_DUALOUTPUT_STOP_STREAM(jsonParams,jsonReturnStr); break;
 		case JavascriptApi::JS_DUALOUTPUT_REMOVE_SCENE: JS_DUALOUTPUT_REMOVE_SCENE(jsonParams,jsonReturnStr); break;
+		case JavascriptApi::JS_DUALOUTPUT_SET_SCENE_LINK:
+			JS_DUALOUTPUT_SET_SCENE_LINK(jsonParams, jsonReturnStr);
+			break;
+		case JavascriptApi::JS_DUALOUTPUT_GET_SCENE_LINKS:
+			JS_DUALOUTPUT_GET_SCENE_LINKS(jsonParams, jsonReturnStr);
+			break;
 		case JavascriptApi::JS_DOWNLOAD_FILE: JS_DOWNLOAD_FILE(jsonParams, jsonReturnStr); break;
 		case JavascriptApi::JS_READ_FILE: JS_READ_FILE(jsonParams, jsonReturnStr); break;
 		case JavascriptApi::JS_DELETE_FILES: JS_DELETE_FILES(jsonParams, jsonReturnStr); break;
 		case JavascriptApi::JS_DROP_FOLDER: JS_DROP_FOLDER(jsonParams, jsonReturnStr); break;
 		case JavascriptApi::JS_QUERY_DOWNLOADS_FOLDER: JS_QUERY_DOWNLOADS_FOLDER(jsonParams, jsonReturnStr); break;
 		case JavascriptApi::JS_GET_LOGS_REPORT_STRING: JS_GET_LOGS_REPORT_STRING(jsonParams, jsonReturnStr); break;
+		case JavascriptApi::JS_OBS_SOURCE_CREATE_DETACHED:
+			JS_OBS_SOURCE_CREATE_DETACHED(jsonParams, jsonReturnStr);
+			break;
+		case JavascriptApi::JS_OBS_SOURCE_RELEASE_DETACHED:
+			JS_OBS_SOURCE_RELEASE_DETACHED(jsonParams, jsonReturnStr);
+			break;
 		case JavascriptApi::JS_OBS_SOURCE_CREATE: JS_OBS_SOURCE_CREATE(jsonParams, jsonReturnStr); break;
 		case JavascriptApi::JS_OBS_SOURCE_DESTROY: JS_OBS_SOURCE_DESTROY(jsonParams, jsonReturnStr); break;
 		case JavascriptApi::JS_DOCK_SETAREA: JS_DOCK_SETAREA(jsonParams, jsonReturnStr); break;
@@ -1793,7 +1812,7 @@ void PluginJsHandler::JS_SCENE_ADD(const json11::Json& params, std::string& out_
 	// This code is executed in the context of the QMainWindow's thread.
 	QMetaObject::invokeMethod(
 		mainWindow,
-		[canvas_name, mainWindow, scene_name, source_name, &out_jsonReturn]() {
+		[this, canvas_name, mainWindow, scene_name, source_name, &out_jsonReturn]() {
 			OBSSourceAutoRelease scene = resolveSceneSource(canvas_name, scene_name);
 			OBSSourceAutoRelease source = obs_get_source_by_name(source_name.c_str());
 			if (!scene)
@@ -1816,6 +1835,8 @@ void PluginJsHandler::JS_SCENE_ADD(const json11::Json& params, std::string& out_
 				saveVerticalEdit(canvas_name);
 				if (!scene_item)
 					out_jsonReturn = Json(Json::object({{"error", "Failed to add source to scene"}})).dump();
+				else
+					releaseDetached(source);
 			}
 		},
 		Qt::BlockingQueuedConnection);
@@ -2422,6 +2443,7 @@ void PluginJsHandler::JS_INSTALL_FONT(const json11::Json& params, std::string& o
 		if (id != -1)
 		{
 			std::wstring fontDir = getFontsDir();
+			const std::filesystem::path src = utf8_to_ws(filepath);
 
 			try
 			{
@@ -2430,8 +2452,8 @@ void PluginJsHandler::JS_INSTALL_FONT(const json11::Json& params, std::string& o
 
 				// Copy the file, overwrite if it already exists
 				std::filesystem::path destPath = fontDir;
-				destPath /= std::filesystem::path(filepath).filename();
-				std::filesystem::copy(filepath, destPath, std::filesystem::copy_options::overwrite_existing);
+				destPath /= src.filename();
+				std::filesystem::copy(src, destPath, std::filesystem::copy_options::overwrite_existing);
 			}
 			catch (const std::filesystem::filesystem_error &e)
 			{
@@ -2459,7 +2481,7 @@ void PluginJsHandler::JS_READ_FILE(const Json &params, std::string &out_jsonRetu
 	std::string filepath = param2Value.string_value();
 	std::string filecontents;
 
-	std::ifstream file(filepath, std::ios::binary | std::ios::ate);
+	std::ifstream file(std::filesystem::path(utf8_to_ws(filepath)), std::ios::binary | std::ios::ate);
 
 	Json ret;
 
@@ -2522,12 +2544,10 @@ void PluginJsHandler::JS_DELETE_FILES(const Json &params, std::string &out_jsonR
 		{
 			const auto &filepath = filepathJson["path"].string_value();
 
-			std::filesystem::path downloadsDir = std::filesystem::path(getDownloadsDir());
-			std::filesystem::path fullPath = downloadsDir / filepath;
-			std::filesystem::path normalizedPath = fullPath.lexically_normal();
+			std::filesystem::path normalizedPath;
+			std::string ignoredErr;
 
-			// Check if filepath contains relative components that move outside the downloads directory
-			if (normalizedPath.string().find(downloadsDir.string()) != 0)
+			if (!resolveWithinDownloads(getDownloadsDir(), filepath, normalizedPath, ignoredErr))
 			{
 				errors.push_back("Invalid path: " + filepath);
 			}
@@ -2560,14 +2580,23 @@ void PluginJsHandler::JS_DROP_FOLDER(const Json &params, std::string &out_jsonRe
 {
 	const auto &filepath = params["param2"].string_value();
 
-	std::filesystem::path downloadsDir = std::filesystem::path(getDownloadsDir());
-	std::filesystem::path fullPath = downloadsDir / filepath;
-	std::filesystem::path normalizedPath = fullPath.lexically_normal();
+	const std::wstring downloadsDir = getDownloadsDir();
+	std::filesystem::path normalizedPath;
+	std::string ignoredErr;
 
-	// Check if filepath contains relative components that move outside the downloads directory
-	if (normalizedPath.string().find(downloadsDir.string()) != 0)
+	auto trimSeparators = [](std::wstring s) {
+		while (!s.empty() && (s.back() == L'\\' || s.back() == L'/'))
+			s.pop_back();
+		return s;
+	};
+
+	if (!resolveWithinDownloads(downloadsDir, filepath, normalizedPath, ignoredErr))
 	{
 		out_jsonReturn = Json(Json::object({{"error", "Invalid path: " + filepath}})).dump();
+	}
+	else if (_wcsicmp(trimSeparators(normalizedPath.wstring()).c_str(), trimSeparators(std::filesystem::path(downloadsDir).lexically_normal().wstring()).c_str()) == 0)
+	{
+		out_jsonReturn = Json(Json::object({{"error", "Refusing to delete the Streamlabs folder itself: " + filepath}})).dump();
 	}
 	else
 	{
@@ -2609,17 +2638,25 @@ void PluginJsHandler::JS_GET_LOGS_REPORT_STRING(const json11::Json& params, std:
 
 		// Read the file content
 		std::vector<char> buffer(std::istreambuf_iterator<char>(file), {});
-		fullReport += "-- " + filePath.filename().string() + " --\n\n";
+		fullReport += "-- " + ws_to_utf8(filePath.filename().wstring()) + " --\n\n";
 		fullReport.append(buffer.begin(), buffer.end());
 		fullReport += "\n\n-- END OF FILE --\n\n";
 	};
 
-	std::string appDataPath = getenv("APPDATA");
-	std::string programDataPath = getenv("PROGRAMDATA");
-	std::string logDir = appDataPath + "\\obs-studio\\logs";
-	std::string cefLogPath = appDataPath + "\\StreamlabsOBS_CEF_Cache\\cef.log";
-	std::string migrationLogPath = appDataPath + "\\StreamlabsOBS_CEF_Cache\\profile-migration.log";
-	std::string streamlabsServiceDir = programDataPath + "\\StreamlabsService";
+	const fs::path appDataPath = WindowsFunctions::RoamingAppDataPath();
+	const wchar_t *programDataEnv = _wgetenv(L"PROGRAMDATA");
+	const fs::path programDataPath = programDataEnv ? fs::path(programDataEnv) : fs::path();
+
+	// Left empty when the base folder is unknown; fs::exists() is false for an empty path
+	fs::path logDir, cefLogPath, migrationLogPath, streamlabsServiceDir;
+	if (!appDataPath.empty())
+	{
+		logDir = appDataPath / L"obs-studio" / L"logs";
+		cefLogPath = appDataPath / L"StreamlabsOBS_CEF_Cache" / L"cef.log";
+		migrationLogPath = appDataPath / L"StreamlabsOBS_CEF_Cache" / L"profile-migration.log";
+	}
+	if (!programDataPath.empty())
+		streamlabsServiceDir = programDataPath / L"StreamlabsService";
 
 	try
 	{
@@ -2641,7 +2678,7 @@ void PluginJsHandler::JS_GET_LOGS_REPORT_STRING(const json11::Json& params, std:
 
 					if (currentLogDirSize + fileSize > maxLogFileSize)
 					{
-						fullReport += "-- " + path.filename().string() + " --\n\n";
+						fullReport += "-- " + ws_to_utf8(path.filename().wstring()) + " --\n\n";
 						fullReport += "File too large to fit in report.\n\n";
 						continue;
 					}
@@ -2705,7 +2742,7 @@ void PluginJsHandler::JS_QUERY_DOWNLOADS_FOLDER(const Json &params, std::string 
 	{
 		// Use recursive_directory_iterator for recursive traversal
 		for (const auto &entry : std::filesystem::recursive_directory_iterator(downloadsFolderFullPath))
-			pathsList.push_back(entry.path().generic_string());
+			pathsList.push_back(ws_to_utf8(entry.path().generic_wstring()));
 
 		out_jsonReturn = Json(Json::array(pathsList)).dump();
 	}
@@ -3123,6 +3160,175 @@ void PluginJsHandler::JS_OBS_SOURCE_CREATE(const Json &params, std::string &out_
 				out_jsonReturn = Json(Json::object({{"error", "Failed to add source to scene"}})).dump();
 
 			obs_source_release(source);
+		},
+		Qt::BlockingQueuedConnection);
+}
+
+void PluginJsHandler::holdDetached(obs_source_t *source, const std::string &appKey)
+{
+	std::lock_guard<std::mutex> grd(m_detachedMtx);
+	m_detached[source] = appKey;
+}
+
+// Releases outside the lock: libobs may take its own locks while destroying the source
+bool PluginJsHandler::releaseDetached(obs_source_t *source)
+{
+	{
+		std::lock_guard<std::mutex> grd(m_detachedMtx);
+
+		if (m_detached.erase(source) == 0)
+			return false;
+	}
+
+	obs_source_release(source);
+	return true;
+}
+
+size_t PluginJsHandler::releaseDetachedForApp(const std::string &appKey)
+{
+	std::vector<obs_source_t *> sources;
+
+	{
+		std::lock_guard<std::mutex> grd(m_detachedMtx);
+
+		for (auto it = m_detached.begin(); it != m_detached.end();)
+		{
+			if (appKey.empty() || it->second == appKey)
+			{
+				sources.push_back(it->first);
+				it = m_detached.erase(it);
+			}
+			else
+				++it;
+		}
+	}
+
+	for (obs_source_t *source : sources)
+		obs_source_release(source);
+
+	return sources.size();
+}
+
+/*static*/
+void PluginJsHandler::onDetachedSourceRemove(void *data, calldata_t *params)
+{
+	static_cast<PluginJsHandler *>(data)->releaseDetached((obs_source_t *)calldata_ptr(params, "source"));
+}
+
+void PluginJsHandler::updateDetachedGate(obs_frontend_event event)
+{
+	switch (event)
+	{
+	case OBS_FRONTEND_EVENT_FINISHED_LOADING:
+		m_obsLoaded = true;
+		m_detachedReady = true;
+		break;
+	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED:
+		m_detachedReady = m_obsLoaded.load();
+		break;
+	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGING:
+	case OBS_FRONTEND_EVENT_SCRIPTING_SHUTDOWN:
+	case OBS_FRONTEND_EVENT_EXIT:
+		m_detachedReady = false;
+		break;
+	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CLEANUP:
+		m_detachedReady = false;
+		releaseDetachedForApp("");
+		break;
+	default:
+		break;
+	}
+}
+
+void PluginJsHandler::JS_OBS_SOURCE_CREATE_DETACHED(const Json &params, std::string &out_jsonReturn)
+{
+	QMainWindow *mainWindow = (QMainWindow *)obs_frontend_get_main_window();
+
+	// This code is executed in the context of the QMainWindow's thread.
+	QMetaObject::invokeMethod(
+		mainWindow,
+		[this, &params, &out_jsonReturn]() {
+			const auto &id = params["param2"].string_value();
+			const auto &name = params["param3"].string_value();
+			const auto &settings_jsonStr = params["param4"].string_value();
+			const auto &appKey = params["param5"].string_value();
+
+			// Closed by the collection cleanup before OBS pumps events, so a create queued into that pump is refused
+			if (!m_detachedReady)
+			{
+				out_jsonReturn = Json(Json::object({{"error", "OBS is not ready"}})).dump();
+				return;
+			}
+
+			if (appKey.empty())
+			{
+				out_jsonReturn = Json(Json::object({{"error", "appKey is required"}})).dump();
+				return;
+			}
+
+			// Scenes, groups, filters and transitions are not swept when a collection is cleared
+			bool isInput = false;
+			const char *typeId = nullptr;
+
+			for (size_t idx = 0; obs_enum_input_types(idx, &typeId); ++idx)
+			{
+				if (id == typeId)
+				{
+					isInput = true;
+					break;
+				}
+			}
+
+			if (!isInput)
+			{
+				out_jsonReturn = Json(Json::object({{"error", "not an input source type, " + id}})).dump();
+				return;
+			}
+
+			OBSSourceAutoRelease existingSource = obs_get_source_by_name(name.c_str());
+
+			if (existingSource != nullptr)
+			{
+				out_jsonReturn = Json(Json::object({{"error", "name already exists, " + name}})).dump();
+				return;
+			}
+
+			obs_data_t *settings = obs_data_create_from_json(settings_jsonStr.c_str());
+			obs_source_t *source = obs_source_create(id.c_str(), name.c_str(), settings, nullptr);
+			obs_data_release(settings);
+
+			if (!source)
+			{
+				out_jsonReturn = Json(Json::object({{"error", "obs_source_create returned null"}})).dump();
+				return;
+			}
+
+			obs_data_t *settingsSource = obs_source_get_settings(source);
+
+			Json jsonReturnValue = Json::object({{"uuid", Json(obs_source_get_uuid(source))},
+							     {"settings", Json(obs_data_get_json(settingsSource))},
+							     {"audio_mixers", Json(std::to_string(obs_source_get_audio_mixers(source)))},
+							     {"deinterlace_mode", Json(std::to_string(obs_source_get_deinterlace_mode(source)))},
+							     {"deinterlace_field_order", Json(std::to_string(obs_source_get_deinterlace_field_order(source)))}});
+
+			out_jsonReturn = jsonReturnValue.dump();
+			obs_data_release(settingsSource);
+
+			holdDetached(source, appKey);
+		},
+		Qt::BlockingQueuedConnection);
+}
+
+void PluginJsHandler::JS_OBS_SOURCE_RELEASE_DETACHED(const Json &params, std::string &out_jsonReturn)
+{
+	QMainWindow *mainWindow = (QMainWindow *)obs_frontend_get_main_window();
+
+	// This code is executed in the context of the QMainWindow's thread.
+	QMetaObject::invokeMethod(
+		mainWindow,
+		[this, &params, &out_jsonReturn]() {
+			const size_t released = releaseDetachedForApp(params["param2"].string_value());
+			out_jsonReturn = Json(Json::object({{"released", (int)released}})).dump();
 		},
 		Qt::BlockingQueuedConnection);
 }
@@ -4204,7 +4410,7 @@ void PluginJsHandler::JS_GET_CANVAS_DIMENSIONS(const json11::Json &params, std::
 /*static*/
 void PluginJsHandler::handle_obs_frontend_event(obs_frontend_event event, void *data)
 {
-
+	PluginJsHandler::instance().updateDetachedGate(event);
 }
 
 /***
@@ -4382,7 +4588,7 @@ void PluginJsHandler::loadFonts()
 				}
 				else
 				{
-					blog(LOG_ERROR, "Streamlabs - AddFontResourceA %s", filepath.c_str());
+					blog(LOG_ERROR, "Streamlabs - AddFontResourceW %s", filepath.c_str());
 				}
 			}
 		}
@@ -4407,6 +4613,23 @@ static std::string dualUnavailableError()
 static std::string dualSuccess()
 {
 	return Json(Json::object({{"status", "success"}})).dump();
+}
+
+static Json dualSceneLinksJson()
+{
+	std::vector<Json> links;
+
+	for (const SlDualResolvedSceneLink &link : SlDualOutput::instance().sceneLinks())
+	{
+		links.push_back(Json::object({
+			{"main_scene", link.mainName},
+			{"main_uuid", link.mainUuid},
+			{"vertical_scene", link.verticalName},
+			{"vertical_uuid", link.verticalUuid},
+		}));
+	}
+
+	return links;
 }
 
 // Marshals to the UI thread and runs fn there, like every other handler in this file.
@@ -4455,15 +4678,17 @@ void PluginJsHandler::JS_DUALOUTPUT_GET_STATE(const json11::Json &params, std::s
 		}
 
 		out_jsonReturn = Json(Json::object({
-			{"available", dual.available()},
-			{"enabled", cfg.enabled},
-			{"canvas", Json::object({{"width", static_cast<int>(cfg.canvasWidth)}, {"height", static_cast<int>(cfg.canvasHeight)}})},
-			{"active_scene", dual.activeSceneName()},
-			{"scenes", scenes},
-			{"stream_state", dual.streamState()},
-			{"output_mode", slDualOutputModeToString(cfg.outputMode)},
-			{"eb_available", ebAvailable},
-		})).dump();
+					      {"available", dual.available()},
+					      {"enabled", cfg.enabled},
+					      {"canvas", Json::object({{"width", static_cast<int>(cfg.canvasWidth)}, {"height", static_cast<int>(cfg.canvasHeight)}})},
+					      {"active_scene", dual.activeSceneName()},
+					      {"scenes", scenes},
+					      {"scene_links", dualSceneLinksJson()},
+					      {"stream_state", dual.streamState()},
+					      {"output_mode", slDualOutputModeToString(cfg.outputMode)},
+					      {"eb_available", ebAvailable},
+				      }))
+					 .dump();
 	});
 }
 
@@ -4830,6 +5055,57 @@ void PluginJsHandler::JS_DUALOUTPUT_REMOVE_SCENE(const json11::Json &params, std
 	});
 }
 
+void PluginJsHandler::JS_DUALOUTPUT_SET_SCENE_LINK(const json11::Json &params, std::string &out_jsonReturn)
+{
+	if (!params["param2"].is_string() || params["param2"].string_value().empty())
+	{
+		out_jsonReturn = Json(Json::object({{"error", "param2 (mainScene) must be a non-empty string"}})).dump();
+		return;
+	}
+
+	// "" removes the link, so it has to be an explicit string rather than an omitted argument.
+	if (!params["param3"].is_string())
+	{
+		out_jsonReturn = Json(Json::object({{"error", "param3 (verticalScene) must be a string"}})).dump();
+		return;
+	}
+
+	std::string main_name = params["param2"].string_value();
+	std::string vertical_name = params["param3"].string_value();
+
+	onUiThread([main_name, vertical_name, &out_jsonReturn]() {
+		switch (SlDualOutput::instance().setSceneLink(main_name, vertical_name))
+		{
+		case SlDualSceneLinkResult::Ok:
+			out_jsonReturn = dualSuccess();
+			break;
+		case SlDualSceneLinkResult::MainNotFound:
+			out_jsonReturn = Json(Json::object({{"error", "Did not find a main-canvas scene with name " + main_name}})).dump();
+			break;
+		case SlDualSceneLinkResult::VerticalNotFound:
+			out_jsonReturn = Json(Json::object({{"error", "Did not find a vertical scene with name " + vertical_name}})).dump();
+			break;
+		case SlDualSceneLinkResult::Unavailable:
+		default:
+			out_jsonReturn = dualUnavailableError();
+			break;
+		}
+	});
+}
+
+void PluginJsHandler::JS_DUALOUTPUT_GET_SCENE_LINKS(const json11::Json &params, std::string &out_jsonReturn)
+{
+	onUiThread([&out_jsonReturn]() {
+		if (!SlDualOutput::instance().available())
+		{
+			out_jsonReturn = dualUnavailableError();
+			return;
+		}
+
+		out_jsonReturn = Json(Json::object({{"links", dualSceneLinksJson()}})).dump();
+	});
+}
+
 void PluginJsHandler::JS_BROWSERSOURCE_SEND_MESSAGE(const json11::Json &params, std::string &out_jsonReturn)
 {
 	const std::string sourceName = params["param2"].string_value();
@@ -4956,6 +5232,13 @@ bool PluginJsHandler::resolveWithinDownloads(const std::wstring &downloadsDir, c
 	if (inputPath.empty())
 	{
 		out_error = "Invalid path: (empty)";
+		return false;
+	}
+
+	// Win32 stops at an embedded NUL, so "\0x" would reach the filesystem as the root itself.
+	if (inputPath.find('\0') != std::string::npos)
+	{
+		out_error = "Invalid path (contains a NUL character)";
 		return false;
 	}
 

@@ -56,6 +56,8 @@ private:
 	void JS_DROP_FOLDER(const json11::Json &params, std::string &out_jsonReturn);
 	void JS_QUERY_DOWNLOADS_FOLDER(const json11::Json &params, std::string &out_jsonReturn);
 	void JS_OBS_SOURCE_CREATE(const json11::Json &params, std::string &out_jsonReturn);
+	void JS_OBS_SOURCE_CREATE_DETACHED(const json11::Json &params, std::string &out_jsonReturn);
+	void JS_OBS_SOURCE_RELEASE_DETACHED(const json11::Json &params, std::string &out_jsonReturn);
 	void JS_OBS_SOURCE_DESTROY(const json11::Json &params, std::string &out_jsonReturn);
 	void JS_DOCK_SETAREA(const json11::Json &params, std::string &out_jsonReturn);
 	void JS_DOCK_RESIZE(const json11::Json &params, std::string &out_jsonReturn);
@@ -153,6 +155,8 @@ private:
 	void JS_DUALOUTPUT_START_STREAM(const json11::Json &params, std::string &out_jsonReturn);
 	void JS_DUALOUTPUT_STOP_STREAM(const json11::Json &params, std::string &out_jsonReturn);
 	void JS_DUALOUTPUT_REMOVE_SCENE(const json11::Json &params, std::string &out_jsonReturn);
+	void JS_DUALOUTPUT_SET_SCENE_LINK(const json11::Json &params, std::string &out_jsonReturn);
+	void JS_DUALOUTPUT_GET_SCENE_LINKS(const json11::Json &params, std::string &out_jsonReturn);
 
 	std::wstring getDownloadsDir() const;
 	std::wstring getFontsDir() const;
@@ -160,6 +164,18 @@ private:
 	size_t reapExitedChildren();
 
 	static QDockWidget *findDock(const std::string &objectName);
+
+	void holdDetached(obs_source_t *source, const std::string &appKey);
+	bool releaseDetached(obs_source_t *source);
+	size_t releaseDetachedForApp(const std::string &appKey);
+	static void onDetachedSourceRemove(void *data, calldata_t *params);
+	void updateDetachedGate(obs_frontend_event event);
+
+	// Refs held by obs_source_create_detached, released manually and never at module unload
+	std::mutex m_detachedMtx;
+	std::map<obs_source_t *, std::string> m_detached;
+	std::atomic<bool> m_detachedReady = false;
+	std::atomic<bool> m_obsLoaded = false;
 
 	std::mutex m_queueMtx;
 	std::atomic<bool> m_running = false;

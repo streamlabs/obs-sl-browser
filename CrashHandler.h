@@ -22,7 +22,7 @@ public:
 	void setErrorMsg(const std::string &msg) { m_errorMessage = msg; }
 	void setErrorTitle(const std::string &msg) { m_errorTitle = msg; }
 	void setSentryUri(const std::string &uri) { m_sentryURI = uri; }
-	void addLogfilePath(const std::string &path) { m_logfilePaths.push_back(path); }
+	void addLogfilePath(const std::filesystem::path &path) { m_logfilePaths.push_back(path); }
 
 public:
 	static CrashHandler& instance()
@@ -37,7 +37,7 @@ private:
 	std::string m_uploadTitle;
 	std::string m_uploadMessage;
 	std::string m_sentryURI;
-	std::vector<std::string> m_logfilePaths;
+	std::vector<std::filesystem::path> m_logfilePaths;
 	LPTOP_LEVEL_EXCEPTION_FILTER m_normalCrashHandler = nullptr;
 
 private:
@@ -77,30 +77,28 @@ private:
 		    << std::setw(2) << st.wMinute
 		    << std::setw(2) << st.wSecond << ".dmp";	
 	
-		char appdatapath[MAX_PATH];
-		std::string prefix = "Crashes\\";
-		
-		if (SUCCEEDED(SHGetFolderPathA(NULL, CSIDL_APPDATA, NULL, 0, appdatapath)))
-		    prefix = std::string(appdatapath) + "\\StreamlabsOBS\\Crashes\\";
-		
+		const std::filesystem::path roamingPath = WindowsFunctions::RoamingAppDataPath();
+		const std::filesystem::path prefix = roamingPath.empty() ? std::filesystem::path(L"Crashes") : roamingPath / L"StreamlabsOBS" / L"Crashes";
+
 		std::string timestamp = oss.str();
-		std::string finalPath_FullDmp = prefix + exeName + timestamp;
-		std::string finalPath_StackDmp = prefix + exeName + "_stack_" + timestamp;
-	
-		std::filesystem::create_directory(prefix);
+		std::filesystem::path finalPath_FullDmp = prefix / (exeName + timestamp);
+		std::filesystem::path finalPath_StackDmp = prefix / (exeName + "_stack_" + timestamp);
+
+		std::error_code ec;
+		std::filesystem::create_directories(prefix, ec);
 
 		if (!instance().m_errorMessage.empty())
 		    MessageBoxA(NULL, instance().m_errorMessage.c_str(), instance().m_errorTitle.c_str(), MB_OK | MB_ICONERROR | MB_TASKMODAL);
 
-		HANDLE hFileStackDmp = CreateFileA(finalPath_StackDmp.c_str(), GENERIC_WRITE, FILE_SHARE_READ, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+		HANDLE hFileStackDmp = CreateFileW(finalPath_StackDmp.c_str(), GENERIC_WRITE, FILE_SHARE_READ, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
 	
 		if (hFileStackDmp != INVALID_HANDLE_VALUE)
 		{
 		    // Small dmp with just stack, in case heap is huge and something goes wrong with how easy it is to open
 		    auto dumped = pMiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), hFileStackDmp, MINIDUMP_TYPE(MiniDumpWithIndirectlyReferencedMemory | MiniDumpScanMemory), e ? &exceptionInfo : nullptr, nullptr, nullptr);
-		    sendReportToSentry(instance().m_logfilePaths, finalPath_StackDmp.c_str(), instance().m_sentryURI);
+		    sendReportToSentry(instance().m_logfilePaths, finalPath_StackDmp, instance().m_sentryURI);
 		    CloseHandle(hFileStackDmp);
-		    std::filesystem::remove(finalPath_StackDmp);
+		    std::filesystem::remove(finalPath_StackDmp, ec);
 		}
 
 		// todo
@@ -123,7 +121,7 @@ private:
 		//}
 	}
 
-	static void sendReportToSentry(const std::vector<std::string> &logfiles, const std::string &minidump_path, const std::string &uri)
+	static void sendReportToSentry(const std::vector<std::filesystem::path> &logfiles, const std::filesystem::path &minidump_path, const std::string &uri)
 	{
 		DWORD httpCode = 0;
 		DWORD timeoutMS = 10000;
@@ -168,7 +166,7 @@ private:
 
 		for (size_t i = 0; i < logfiles.size(); ++i)
 		{
-			const std::string &logfile_path = logfiles[i];
+			const std::filesystem::path &logfile_path = logfiles[i];
 
 			// Open log file
 			std::ifstream logfile(logfile_path, std::ios::binary | std::ios::ate);
@@ -182,7 +180,7 @@ private:
 			
 			// Read the log file content into a string
 			std::string logfileContent((std::istreambuf_iterator<char>(logfile)), std::istreambuf_iterator<char>());
-			std::string filename = std::filesystem::path(logfile_path).filename().string();
+			std::string filename = WindowsFunctions::PathToUtf8(logfile_path.filename());
 
 			// Construct payload
 			payload += "Content-Disposition: form-data; name=\"log_file\"" + std::to_string(i) + "; filename=\"" + filename + "\"\r\n";

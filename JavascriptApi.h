@@ -102,6 +102,8 @@ public:
 		JS_DUALOUTPUT_START_STREAM,
 		JS_DUALOUTPUT_STOP_STREAM,
 		JS_DUALOUTPUT_REMOVE_SCENE,
+		JS_DUALOUTPUT_SET_SCENE_LINK,
+		JS_DUALOUTPUT_GET_SCENE_LINKS,
 		JS_BROWSERSOURCE_SEND_MESSAGE,
 		JS_PATH_JOIN,
 		JS_GET_ENV_VAR,
@@ -113,6 +115,8 @@ public:
 		JS_WRITE_FILE,
 		JS_IS_PROCESS_RUNNING,
 		JS_STOP_PROCESS,
+		JS_OBS_SOURCE_CREATE_DETACHED,
+		JS_OBS_SOURCE_RELEASE_DETACHED,
 	};
 
 public:
@@ -356,6 +360,20 @@ public:
 			//		Example arg1 = { "settings_jsonStr": "obs_data_get_full_json()", "audio_mixers": "obs_source_get_audio_mixers()", "deinterlace_mode": "obs_source_get_deinterlace_mode()", "deinterlace_field_order": "obs_source_get_deinterlace_field_order()" }
 			{"obs_source_create", JS_OBS_SOURCE_CREATE},
 
+			// .(@function(arg1), @id, @name, @settings_jsonStr, @appKey)
+			//	Creates the input without adding it to any scene. 'id' must be one of obs_get_available_source_types, 'appKey' is required
+			//	The plugin keeps it alive until its first obs_scene_add through this api (OBS's own Add Existing does not end the hold), obs_source_destroy, obs_source_release_detached for its appKey, or the end of the scene collection (a switch, or obs closing)
+			//	An unplaced source is listed by obs_query_all_sources and can be written to the scene collection file by obs; after a restart it is an ordinary unused source that nothing keeps alive
+			//	Error "OBS is not ready" until OBS has finished loading and while a scene collection switches
+			//		Example arg1 = { "uuid": "...", "settings": "obs_data_get_json()", "audio_mixers": "obs_source_get_audio_mixers()", "deinterlace_mode": "obs_source_get_deinterlace_mode()", "deinterlace_field_order": "obs_source_get_deinterlace_field_order()" } or { "error" }
+			{"obs_source_create_detached", JS_OBS_SOURCE_CREATE_DETACHED},
+
+			// .(@function(arg1), @appKey)
+			//	Stops keeping alive that app's sources made by obs_source_create_detached and not yet added to a scene. "" releases every app's
+			//	Each one that is in no scene is destroyed
+			//		Example arg1 = { "released": 1 }
+			{"obs_source_release_detached", JS_OBS_SOURCE_RELEASE_DETACHED},
+
 			// .(@function(arg1), name)
 			//	Destroys an obs source with the name provided if it exists via obs_source_remove(name)
 			//	NOTE: Can be used to destroy scenes/transition/colletions, as they are types of sources. In the case of scenes or scene colletions, obs_sceneitem_remove/obs_sceneitem_release on sources belonging to it akin to OSN scene remove
@@ -592,6 +610,13 @@ public:
 			*	trailing, optional @canvas argument - "" or omitted means the main canvas, "vertical" means this one.
 			*	An unrecognised value resolves nothing rather than falling back to main, so a typo cannot silently
 			*	edit the wrong canvas. Scene names may repeat across canvases without colliding.
+			*	Vertical scenes are composed independently. A main scene may be linked to one vertical scene
+			*	(dualoutput_setSceneLink): whenever OBS's program scene becomes a linked main scene - scenes dock,
+			*	hotkey, studio mode take, or this api - the vertical canvas starts its own transition to the linked
+			*	scene as the main transition starts. Its own transition type and duration apply, so the two can land
+			*	at different times. A T-bar drag switches it when the drag completes. An unlinked main scene leaves
+			*	it where it is. This holds while dual output is disabled too, and the vertical canvas is brought in
+			*	line with the program scene's link whenever it attaches (load, collection switch) or is enabled.
 			*
 			* The canvas is detached while a scene collection loads or switches, and dual output calls answer
 			*	{ "error": "Dual output unavailable" } during that window. Gate setup on dualoutput_getState().available.
@@ -599,7 +624,7 @@ public:
 
 			// .(@function(arg1))
 			//		Example arg1 = { "available": bool, "enabled": bool, "canvas": { "width": 1080, "height": 1920 },
-			//			"active_scene": ".", "scenes": [ "." ], "stream_state": "idle|starting|live|reconnecting|stopping",
+			//			"active_scene": ".", "scenes": [ "." ], "scene_links": [ ... as dualoutput_getSceneLinks ], "stream_state": "idle|starting|live|reconnecting|stopping",
 			//			"output_mode": "rtmp|enhanced_broadcasting", "eb_available": bool }
 			//	'available' is false until the canvas is attached; everything else is still readable before then.
 			//	'eb_available' reports whether the main stream is using OBS multitrack, without which
@@ -666,6 +691,18 @@ public:
 			// .(@function(arg1), @sceneName)
 			//	Removes a scene from the vertical canvas. Fails on the last remaining scene.
 			{"dualoutput_removeScene", JS_DUALOUTPUT_REMOVE_SCENE},
+
+			// .(@function(arg1), @mainSceneName, @verticalSceneName)
+			//	Links a main-canvas scene to a vertical scene; several main scenes may share one vertical scene.
+			//	Setting a link replaces the main scene's previous one, and "" as verticalSceneName removes it.
+			//	Linking the scene that is on program switches the vertical canvas at once; unlinking never switches.
+			//	Links are saved per scene collection by scene uuid, so they survive renames, and are dropped when either scene is deleted.
+			{"dualoutput_setSceneLink", JS_DUALOUTPUT_SET_SCENE_LINK},
+
+			// .(@function(arg1))
+			//		Example arg1 = { "links": [ { "main_scene": ".", "main_uuid": ".", "vertical_scene": ".", "vertical_uuid": "." } ] }
+			//	dualoutput_getState().scene_links holds the same list. A change to the links sends no event.
+			{"dualoutput_getSceneLinks", JS_DUALOUTPUT_GET_SCENE_LINKS},
 
 			/***
 			* Browser sources
