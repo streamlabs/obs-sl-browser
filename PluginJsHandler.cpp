@@ -2422,6 +2422,7 @@ void PluginJsHandler::JS_INSTALL_FONT(const json11::Json& params, std::string& o
 		if (id != -1)
 		{
 			std::wstring fontDir = getFontsDir();
+			const std::filesystem::path src = utf8_to_ws(filepath);
 
 			try
 			{
@@ -2430,8 +2431,8 @@ void PluginJsHandler::JS_INSTALL_FONT(const json11::Json& params, std::string& o
 
 				// Copy the file, overwrite if it already exists
 				std::filesystem::path destPath = fontDir;
-				destPath /= std::filesystem::path(filepath).filename();
-				std::filesystem::copy(filepath, destPath, std::filesystem::copy_options::overwrite_existing);
+				destPath /= src.filename();
+				std::filesystem::copy(src, destPath, std::filesystem::copy_options::overwrite_existing);
 			}
 			catch (const std::filesystem::filesystem_error &e)
 			{
@@ -2459,7 +2460,7 @@ void PluginJsHandler::JS_READ_FILE(const Json &params, std::string &out_jsonRetu
 	std::string filepath = param2Value.string_value();
 	std::string filecontents;
 
-	std::ifstream file(filepath, std::ios::binary | std::ios::ate);
+	std::ifstream file(std::filesystem::path(utf8_to_ws(filepath)), std::ios::binary | std::ios::ate);
 
 	Json ret;
 
@@ -2609,17 +2610,25 @@ void PluginJsHandler::JS_GET_LOGS_REPORT_STRING(const json11::Json& params, std:
 
 		// Read the file content
 		std::vector<char> buffer(std::istreambuf_iterator<char>(file), {});
-		fullReport += "-- " + filePath.filename().string() + " --\n\n";
+		fullReport += "-- " + ws_to_utf8(filePath.filename().wstring()) + " --\n\n";
 		fullReport.append(buffer.begin(), buffer.end());
 		fullReport += "\n\n-- END OF FILE --\n\n";
 	};
 
-	std::string appDataPath = getenv("APPDATA");
-	std::string programDataPath = getenv("PROGRAMDATA");
-	std::string logDir = appDataPath + "\\obs-studio\\logs";
-	std::string cefLogPath = appDataPath + "\\StreamlabsOBS_CEF_Cache\\cef.log";
-	std::string migrationLogPath = appDataPath + "\\StreamlabsOBS_CEF_Cache\\profile-migration.log";
-	std::string streamlabsServiceDir = programDataPath + "\\StreamlabsService";
+	const fs::path appDataPath = WindowsFunctions::RoamingAppDataPath();
+	const wchar_t *programDataEnv = _wgetenv(L"PROGRAMDATA");
+	const fs::path programDataPath = programDataEnv ? fs::path(programDataEnv) : fs::path();
+
+	// Left empty when the base folder is unknown; fs::exists() is false for an empty path
+	fs::path logDir, cefLogPath, migrationLogPath, streamlabsServiceDir;
+	if (!appDataPath.empty())
+	{
+		logDir = appDataPath / L"obs-studio" / L"logs";
+		cefLogPath = appDataPath / L"StreamlabsOBS_CEF_Cache" / L"cef.log";
+		migrationLogPath = appDataPath / L"StreamlabsOBS_CEF_Cache" / L"profile-migration.log";
+	}
+	if (!programDataPath.empty())
+		streamlabsServiceDir = programDataPath / L"StreamlabsService";
 
 	try
 	{
@@ -2641,7 +2650,7 @@ void PluginJsHandler::JS_GET_LOGS_REPORT_STRING(const json11::Json& params, std:
 
 					if (currentLogDirSize + fileSize > maxLogFileSize)
 					{
-						fullReport += "-- " + path.filename().string() + " --\n\n";
+						fullReport += "-- " + ws_to_utf8(path.filename().wstring()) + " --\n\n";
 						fullReport += "File too large to fit in report.\n\n";
 						continue;
 					}
@@ -2705,7 +2714,7 @@ void PluginJsHandler::JS_QUERY_DOWNLOADS_FOLDER(const Json &params, std::string 
 	{
 		// Use recursive_directory_iterator for recursive traversal
 		for (const auto &entry : std::filesystem::recursive_directory_iterator(downloadsFolderFullPath))
-			pathsList.push_back(entry.path().generic_string());
+			pathsList.push_back(ws_to_utf8(entry.path().generic_wstring()));
 
 		out_jsonReturn = Json(Json::array(pathsList)).dump();
 	}
@@ -4382,7 +4391,7 @@ void PluginJsHandler::loadFonts()
 				}
 				else
 				{
-					blog(LOG_ERROR, "Streamlabs - AddFontResourceA %s", filepath.c_str());
+					blog(LOG_ERROR, "Streamlabs - AddFontResourceW %s", filepath.c_str());
 				}
 			}
 		}
