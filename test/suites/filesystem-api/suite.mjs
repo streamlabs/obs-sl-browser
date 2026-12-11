@@ -1228,7 +1228,10 @@ export default {
 			 * regressed deletes it, sandbox included, so this runs after every step that needs one.
 			 * The canary tells a refusal from a delete that merely answered with an error.
 			 */
-			await r.step("fs_dropFolder will not delete the folder it is confined to", async () => {
+			const ROOT_DELETE_STEP = "fs_dropFolder will not delete the folder it is confined to";
+			if (process.env.SLB_TEST_ALLOW_ROOT_DELETE !== "1") {
+				r.skip(ROOT_DELETE_STEP, `a regressed guard deletes ${ROOT}; set SLB_TEST_ALLOW_ROOT_DELETE=1 on a disposable profile`);
+			} else await r.step(ROOT_DELETE_STEP, async () => {
 				writeFileSync(A("canary.txt"), "canary");
 				for (const target of ["", ".", `${SANDBOX}\\..`, `${SANDBOX}\\..\\.`]) {
 					const res = await cdp.call("fs_dropFolder", target);
