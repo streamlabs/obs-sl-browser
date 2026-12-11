@@ -148,6 +148,9 @@ PluginJsHandler::~PluginJsHandler()
 {
 	stop();
 
+	if (!m_detached.empty())
+		blog(LOG_WARNING, "[sl-browser] %zu detached sources still held at unload", m_detached.size());
+
 	if (m_childJob)
 		CloseHandle(m_childJob);
 
@@ -208,11 +211,15 @@ void PluginJsHandler::start()
 	m_uiHeartbeatTimer->start(1000);
 
 	m_freezeCheckThread = std::thread(&PluginJsHandler::freezeCheckThread, this);
+
+	signal_handler_connect(obs_get_signal_handler(), "source_remove", onDetachedSourceRemove, this);
 }
 
 void PluginJsHandler::stop()
 {
-	m_running = false;
+	// stop() runs again from the destructor after obs_shutdown(), when the signal handler is gone.
+	if (m_running.exchange(false))
+		signal_handler_disconnect(obs_get_signal_handler(), "source_remove", onDetachedSourceRemove, this);
 
 	if (m_workerThread.joinable())
 		m_workerThread.join();
@@ -421,6 +428,12 @@ void PluginJsHandler::executeApiRequest(const std::string &funcName, const std::
 		case JavascriptApi::JS_DROP_FOLDER: JS_DROP_FOLDER(jsonParams, jsonReturnStr); break;
 		case JavascriptApi::JS_QUERY_DOWNLOADS_FOLDER: JS_QUERY_DOWNLOADS_FOLDER(jsonParams, jsonReturnStr); break;
 		case JavascriptApi::JS_GET_LOGS_REPORT_STRING: JS_GET_LOGS_REPORT_STRING(jsonParams, jsonReturnStr); break;
+		case JavascriptApi::JS_OBS_SOURCE_CREATE_DETACHED:
+			JS_OBS_SOURCE_CREATE_DETACHED(jsonParams, jsonReturnStr);
+			break;
+		case JavascriptApi::JS_OBS_SOURCE_RELEASE_DETACHED:
+			JS_OBS_SOURCE_RELEASE_DETACHED(jsonParams, jsonReturnStr);
+			break;
 		case JavascriptApi::JS_OBS_SOURCE_CREATE: JS_OBS_SOURCE_CREATE(jsonParams, jsonReturnStr); break;
 		case JavascriptApi::JS_OBS_SOURCE_DESTROY: JS_OBS_SOURCE_DESTROY(jsonParams, jsonReturnStr); break;
 		case JavascriptApi::JS_DOCK_SETAREA: JS_DOCK_SETAREA(jsonParams, jsonReturnStr); break;
@@ -1793,7 +1806,7 @@ void PluginJsHandler::JS_SCENE_ADD(const json11::Json& params, std::string& out_
 	// This code is executed in the context of the QMainWindow's thread.
 	QMetaObject::invokeMethod(
 		mainWindow,
-		[canvas_name, mainWindow, scene_name, source_name, &out_jsonReturn]() {
+		[this, canvas_name, mainWindow, scene_name, source_name, &out_jsonReturn]() {
 			OBSSourceAutoRelease scene = resolveSceneSource(canvas_name, scene_name);
 			OBSSourceAutoRelease source = obs_get_source_by_name(source_name.c_str());
 			if (!scene)
@@ -1816,6 +1829,8 @@ void PluginJsHandler::JS_SCENE_ADD(const json11::Json& params, std::string& out_
 				saveVerticalEdit(canvas_name);
 				if (!scene_item)
 					out_jsonReturn = Json(Json::object({{"error", "Failed to add source to scene"}})).dump();
+				else
+					releaseDetached(source);
 			}
 		},
 		Qt::BlockingQueuedConnection);
@@ -3143,6 +3158,175 @@ void PluginJsHandler::JS_OBS_SOURCE_CREATE(const Json &params, std::string &out_
 		Qt::BlockingQueuedConnection);
 }
 
+void PluginJsHandler::holdDetached(obs_source_t *source, const std::string &appKey)
+{
+	std::lock_guard<std::mutex> grd(m_detachedMtx);
+	m_detached[source] = appKey;
+}
+
+// Releases outside the lock: libobs may take its own locks while destroying the source
+bool PluginJsHandler::releaseDetached(obs_source_t *source)
+{
+	{
+		std::lock_guard<std::mutex> grd(m_detachedMtx);
+
+		if (m_detached.erase(source) == 0)
+			return false;
+	}
+
+	obs_source_release(source);
+	return true;
+}
+
+size_t PluginJsHandler::releaseDetachedForApp(const std::string &appKey)
+{
+	std::vector<obs_source_t *> sources;
+
+	{
+		std::lock_guard<std::mutex> grd(m_detachedMtx);
+
+		for (auto it = m_detached.begin(); it != m_detached.end();)
+		{
+			if (appKey.empty() || it->second == appKey)
+			{
+				sources.push_back(it->first);
+				it = m_detached.erase(it);
+			}
+			else
+				++it;
+		}
+	}
+
+	for (obs_source_t *source : sources)
+		obs_source_release(source);
+
+	return sources.size();
+}
+
+/*static*/
+void PluginJsHandler::onDetachedSourceRemove(void *data, calldata_t *params)
+{
+	static_cast<PluginJsHandler *>(data)->releaseDetached((obs_source_t *)calldata_ptr(params, "source"));
+}
+
+void PluginJsHandler::updateDetachedGate(obs_frontend_event event)
+{
+	switch (event)
+	{
+	case OBS_FRONTEND_EVENT_FINISHED_LOADING:
+		m_obsLoaded = true;
+		m_detachedReady = true;
+		break;
+	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED:
+		m_detachedReady = m_obsLoaded.load();
+		break;
+	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGING:
+	case OBS_FRONTEND_EVENT_SCRIPTING_SHUTDOWN:
+	case OBS_FRONTEND_EVENT_EXIT:
+		m_detachedReady = false;
+		break;
+	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CLEANUP:
+		m_detachedReady = false;
+		releaseDetachedForApp("");
+		break;
+	default:
+		break;
+	}
+}
+
+void PluginJsHandler::JS_OBS_SOURCE_CREATE_DETACHED(const Json &params, std::string &out_jsonReturn)
+{
+	QMainWindow *mainWindow = (QMainWindow *)obs_frontend_get_main_window();
+
+	// This code is executed in the context of the QMainWindow's thread.
+	QMetaObject::invokeMethod(
+		mainWindow,
+		[this, &params, &out_jsonReturn]() {
+			const auto &id = params["param2"].string_value();
+			const auto &name = params["param3"].string_value();
+			const auto &settings_jsonStr = params["param4"].string_value();
+			const auto &appKey = params["param5"].string_value();
+
+			// Closed by the collection cleanup before OBS pumps events, so a create queued into that pump is refused
+			if (!m_detachedReady)
+			{
+				out_jsonReturn = Json(Json::object({{"error", "OBS is not ready"}})).dump();
+				return;
+			}
+
+			if (appKey.empty())
+			{
+				out_jsonReturn = Json(Json::object({{"error", "appKey is required"}})).dump();
+				return;
+			}
+
+			// Scenes, groups, filters and transitions are not swept when a collection is cleared
+			bool isInput = false;
+			const char *typeId = nullptr;
+
+			for (size_t idx = 0; obs_enum_input_types(idx, &typeId); ++idx)
+			{
+				if (id == typeId)
+				{
+					isInput = true;
+					break;
+				}
+			}
+
+			if (!isInput)
+			{
+				out_jsonReturn = Json(Json::object({{"error", "not an input source type, " + id}})).dump();
+				return;
+			}
+
+			OBSSourceAutoRelease existingSource = obs_get_source_by_name(name.c_str());
+
+			if (existingSource != nullptr)
+			{
+				out_jsonReturn = Json(Json::object({{"error", "name already exists, " + name}})).dump();
+				return;
+			}
+
+			obs_data_t *settings = obs_data_create_from_json(settings_jsonStr.c_str());
+			obs_source_t *source = obs_source_create(id.c_str(), name.c_str(), settings, nullptr);
+			obs_data_release(settings);
+
+			if (!source)
+			{
+				out_jsonReturn = Json(Json::object({{"error", "obs_source_create returned null"}})).dump();
+				return;
+			}
+
+			obs_data_t *settingsSource = obs_source_get_settings(source);
+
+			Json jsonReturnValue = Json::object({{"uuid", Json(obs_source_get_uuid(source))},
+							     {"settings", Json(obs_data_get_json(settingsSource))},
+							     {"audio_mixers", Json(std::to_string(obs_source_get_audio_mixers(source)))},
+							     {"deinterlace_mode", Json(std::to_string(obs_source_get_deinterlace_mode(source)))},
+							     {"deinterlace_field_order", Json(std::to_string(obs_source_get_deinterlace_field_order(source)))}});
+
+			out_jsonReturn = jsonReturnValue.dump();
+			obs_data_release(settingsSource);
+
+			holdDetached(source, appKey);
+		},
+		Qt::BlockingQueuedConnection);
+}
+
+void PluginJsHandler::JS_OBS_SOURCE_RELEASE_DETACHED(const Json &params, std::string &out_jsonReturn)
+{
+	QMainWindow *mainWindow = (QMainWindow *)obs_frontend_get_main_window();
+
+	// This code is executed in the context of the QMainWindow's thread.
+	QMetaObject::invokeMethod(
+		mainWindow,
+		[this, &params, &out_jsonReturn]() {
+			const size_t released = releaseDetachedForApp(params["param2"].string_value());
+			out_jsonReturn = Json(Json::object({{"released", (int)released}})).dump();
+		},
+		Qt::BlockingQueuedConnection);
+}
+
 void PluginJsHandler::JS_OBS_SOURCE_DESTROY(const Json &params, std::string &out_jsonReturn)
 {
 	QMainWindow *mainWindow = (QMainWindow *)obs_frontend_get_main_window();
@@ -4220,7 +4404,7 @@ void PluginJsHandler::JS_GET_CANVAS_DIMENSIONS(const json11::Json &params, std::
 /*static*/
 void PluginJsHandler::handle_obs_frontend_event(obs_frontend_event event, void *data)
 {
-
+	PluginJsHandler::instance().updateDetachedGate(event);
 }
 
 /***
