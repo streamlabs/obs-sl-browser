@@ -574,6 +574,10 @@ export default {
 				if (!existsSync(A("fwd.txt"))) return `it did not land at ${A("fwd.txt")}`;
 			});
 
+			// Win32 stops at the NUL, so an unguarded resolver answers for the sandbox itself.
+			await r.step("a path with an embedded NUL is refused", async () =>
+				wantError("fs_exists", await cdp.call("fs_exists", `${SANDBOX}\u0000ignored`)));
+
 			// The file every "present" probe is aimed at. Written by node, outside the root, so
 			// that only the guard can be the reason a call fails to read or move it.
 			mkdirSync(OUTSIDE_DIR, { recursive: true });
@@ -1233,7 +1237,7 @@ export default {
 				r.skip(ROOT_DELETE_STEP, `a regressed guard deletes ${ROOT}; set SLB_TEST_ALLOW_ROOT_DELETE=1 on a disposable profile`);
 			} else await r.step(ROOT_DELETE_STEP, async () => {
 				writeFileSync(A("canary.txt"), "canary");
-				for (const target of ["", ".", `${SANDBOX}\\..`, `${SANDBOX}\\..\\.`]) {
+				for (const target of ["", ".", `${SANDBOX}\\..`, `${SANDBOX}\\..\\.`, "\u0000ignored"]) {
 					const res = await cdp.call("fs_dropFolder", target);
 					const bad = diag("fs_dropFolder", res);
 					if (bad) return bad;

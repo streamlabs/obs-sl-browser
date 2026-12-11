@@ -4966,6 +4966,13 @@ bool PluginJsHandler::resolveWithinDownloads(const std::wstring &downloadsDir, c
 		return false;
 	}
 
+	// Win32 stops at an embedded NUL, so "\0x" would reach the filesystem as the root itself.
+	if (inputPath.find('\0') != std::string::npos)
+	{
+		out_error = "Invalid path (contains a NUL character)";
+		return false;
+	}
+
 	std::filesystem::path root = std::filesystem::path(downloadsDir).lexically_normal();
 	std::filesystem::path candidate = (root / utf8_to_ws(inputPath)).lexically_normal();
 
