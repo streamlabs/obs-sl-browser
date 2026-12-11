@@ -64,6 +64,11 @@ Every one of those paths is recorded as it is created and removed individually a
 the run fails if any of them is still there at the end. Nothing sweeps the folder for things
 that merely look like the suite's, because the real Streamlabs writes there too.
 
+The step that aims `fs_dropFolder` at the root itself is skipped unless
+`SLB_TEST_ALLOW_ROOT_DELETE=1` is set: if the guard has regressed, it deletes the whole folder.
+CI sets it because the runner's profile is thrown away; set it locally only on a profile you
+can lose.
+
 ### One OBS at a time
 
 The plugin only opens the CEF DevTools port when `SL_PLUGIN_REMOTE_DEBUGGING_PORT` is set. The
