@@ -1,7 +1,10 @@
 #pragma once
 
 #include <string>
+#include <filesystem>
 #include <windows.h>
+#include <ShlObj.h>
+#include <KnownFolders.h>
 #include <wininet.h>
 #include <fstream>
 #include <TlHelp32.h>
@@ -9,9 +12,48 @@
 #include "deps/minizip/unzip.h"
 
 #pragma comment(lib, "wininet.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "ole32.lib")
 
 namespace WindowsFunctions
 {
+	// Empty on failure
+	static std::filesystem::path RoamingAppDataPath()
+	{
+		PWSTR known = nullptr;
+		std::filesystem::path result;
+
+		if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, nullptr, &known)))
+			result = known;
+
+		CoTaskMemFree(known);
+		return result;
+	}
+
+	// Non-throwing, unlike path::u8string()
+	static std::string PathToUtf8(const std::filesystem::path &path)
+	{
+		const std::wstring &wide = path.native();
+		if (wide.empty())
+			return {};
+
+		const int size = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), (int)wide.size(), nullptr, 0, nullptr, nullptr);
+		if (size <= 0)
+			return {};
+
+		std::string utf8(size, '\0');
+		WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), (int)wide.size(), utf8.data(), size, nullptr, nullptr);
+		return utf8;
+	}
+
+	static std::filesystem::path PathFromUtf8(const char *utf8)
+	{
+		if (!utf8)
+			return {};
+
+		return std::filesystem::path(reinterpret_cast<const char8_t *>(utf8));
+	}
+
 	static void ForceForegroundWindow(HWND focusOnWindowHandle)
 	{
 		int style = GetWindowLong(focusOnWindowHandle, GWL_STYLE);

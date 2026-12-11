@@ -3,6 +3,7 @@
 #include <obs-frontend-api.h>
 #include <obs-config.h>
 #include <util\platform.h>
+#include <util\util.hpp>
 
 #include <Windows.h>
 #include <stdio.h>
@@ -165,7 +166,8 @@ void obs_module_post_load(void)
 	CrashHandler::instance().setSentryUri("https://o114354.ingest.sentry.io/api/4506154577756160/minidump/?sentry_key=9860cbedfdebf06a6f209d004b921add");
 	
 	// Path to OBS log file, find the most recently updated log file
-	std::string logdir = os_get_config_path_ptr("obs-studio/logs/");
+	BPtr<char> logdirUtf8 = os_get_config_path_ptr("obs-studio/logs/");
+	const std::filesystem::path logdir = WindowsFunctions::PathFromUtf8(logdirUtf8);
 	std::filesystem::path latest_file;
 	auto latest_time = std::filesystem::file_time_type::min();
 
@@ -205,18 +207,15 @@ void obs_module_post_load(void)
 		blog(LOG_ERROR, "obs-studio/logs/ - An unknown error occurred.");
 	}
 
-	
-	CrashHandler::instance().addLogfilePath(latest_file.string());
-		
+
+	if (!latest_file.empty())
+		CrashHandler::instance().addLogfilePath(latest_file);
+
 	// Path to CEF log file, find the most recently updated log file
-	char cache_path[MAX_PATH];
-	std::string cache_pathStdStr;
-	
-	if (SUCCEEDED(SHGetFolderPathA(NULL, CSIDL_APPDATA, NULL, 0, cache_path)))
-		cache_pathStdStr = std::string(cache_path) + "\\StreamlabsOBS_CEF_Cache";
-	
-	if (!cache_pathStdStr.empty())
-		CrashHandler::instance().addLogfilePath(cache_pathStdStr + "\\cef.log");
+	const std::filesystem::path roamingPath = WindowsFunctions::RoamingAppDataPath();
+
+	if (!roamingPath.empty())
+		CrashHandler::instance().addLogfilePath(roamingPath / L"StreamlabsOBS_CEF_Cache" / L"cef.log");
 
 	/***
 	* Plugin begnis
@@ -268,13 +267,13 @@ void obs_module_post_load(void)
 	{
 		try
 		{
-			char absolute_path[MAX_PATH];
-			GetFullPathNameA(obs_get_module_binary_path(obs_current_module()), MAX_PATH, absolute_path, NULL);
+			std::error_code absoluteEc;
+			const std::filesystem::path absolute_path = std::filesystem::absolute(WindowsFunctions::PathFromUtf8(obs_get_module_binary_path(obs_current_module())), absoluteEc);
 
-			if (!absolute_path)
+			if (absolute_path.empty())
 				return;
-			blog(LOG_ERROR, "[SL_PLUGIN]: obs_module_post_load Module path: %s", absolute_path);
-			std::filesystem::path process_dir = std::filesystem::u8path(absolute_path).parent_path();
+			blog(LOG_ERROR, "[SL_PLUGIN]: obs_module_post_load Module path: %s", WindowsFunctions::PathToUtf8(absolute_path).c_str());
+			std::filesystem::path process_dir = absolute_path.parent_path();
 			if (obs_module_t *browser_module = obs_get_module("obs-browser"))
 			{
 				if (const char *browser_path = obs_get_module_binary_path(browser_module))
