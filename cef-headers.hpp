@@ -29,7 +29,8 @@
 #define ENABLE_WASHIDDEN 0
 #endif
 
-#if defined(CEF_API_ADDED)
+// CEF_API_ADDED alone is true on older headers: CEF_API_VERSION defaults to experimental.
+#if defined(CEF_API_ADDED) && CHROME_VERSION_MAJOR >= 145
 #if CEF_API_ADDED(14500)
 #define SL_HAS_LOOPBACK_PERMISSION 1
 #endif

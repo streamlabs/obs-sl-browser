@@ -64,7 +64,7 @@ void BrowserApp::OnContextInitialized()
 									     "shopping_list_enabled",
 									     "side_panel.google_search_side_panel_enabled",
 									     "side_search.enabled",
-									     "translate",
+									     "translate.enabled",
 									     "url_keyed_anonymized_data_collection.enabled"};
 
 	constexpr std::array<std::string_view, 2> kBrowserFeaturesToEnable{"extensions.block_external_extensions", "extensions.disabled"};
