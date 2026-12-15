@@ -196,11 +196,11 @@ void obs_module_post_load(void)
 	}
 	catch (const std::filesystem::filesystem_error &e)
 	{
-		blog(LOG_ERROR, "obs-studio/logs/ - Filesystem error: ", e.what());
+		blog(LOG_ERROR, "obs-studio/logs/ - Filesystem error: %s", e.what());
 	}
 	catch (const std::runtime_error &e)
 	{
-		blog(LOG_ERROR, "obs-studio/logs/ - Runtime error: ", e.what());
+		blog(LOG_ERROR, "obs-studio/logs/ - Runtime error: %s", e.what());
 	}
 	catch (...)
 	{
@@ -310,7 +310,7 @@ void obs_module_post_load(void)
 				obs_exe_path.resize(obs_exe_path_length);
 				const std::wstring obs_binary_dir = std::filesystem::path(obs_exe_path).parent_path().wstring();
 				std::wstring startparams = L"sl-browser " + std::to_wstring(GetCurrentProcessId()) + L" " + std::to_wstring(myListenPort) + L" " + std::to_wstring(targetListenPort);
-				blog(LOG_ERROR, "[SL_PLUGIN]: obs_module_post_load process_path: %ls", process_path.c_str());
+				blog(LOG_ERROR, "[SL_PLUGIN]: obs_module_post_load process_path: %s", WindowsFunctions::PathToUtf8(process_path).c_str());
 				blog(LOG_ERROR, "[SL_PLUGIN]: obs_module_post_load startparams: %ls", startparams.c_str());
 				DWORD launch_error = ERROR_SUCCESS;
 				browserGood = launch_browser_process(process_path, startparams, obs_binary_dir, si, launch_error);
@@ -329,7 +329,7 @@ void obs_module_post_load(void)
 		if (browserGood && !GrpcPlugin::instance().connectToClient(targetListenPort))
 		{
 			browserGood = FALSE;
-			blog(LOG_ERROR, "%s: obs_module_post_load can't connect to process, GetLastError = %d", obs_module_description(), GetLastError());
+			blog(LOG_ERROR, "%s: obs_module_post_load can't connect to process, GetLastError = %lu", obs_module_description(), GetLastError());
 
 			// Terminates the process
 			TerminateProcess(g_browserProcessInfo.hProcess, EXIT_SUCCESS);
@@ -346,7 +346,7 @@ void obs_module_post_load(void)
 	if (!browserGood)
 	{
 		::MessageBoxA(NULL, errorMsg.c_str(), "Streamlabs Error", MB_ICONERROR | MB_TOPMOST);
-		blog(LOG_ERROR, "Streamlabs: obs_module_post_load can't start proxy process, GetLastError = %d", GetLastError());
+		blog(LOG_ERROR, "Streamlabs: obs_module_post_load can't start proxy process, GetLastError = %lu", GetLastError());
 		return;
 	}
 
