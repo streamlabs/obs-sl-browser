@@ -2523,12 +2523,10 @@ void PluginJsHandler::JS_DELETE_FILES(const Json &params, std::string &out_jsonR
 		{
 			const auto &filepath = filepathJson["path"].string_value();
 
-			std::filesystem::path downloadsDir = std::filesystem::path(getDownloadsDir());
-			std::filesystem::path fullPath = downloadsDir / filepath;
-			std::filesystem::path normalizedPath = fullPath.lexically_normal();
+			std::filesystem::path normalizedPath;
+			std::string ignoredErr;
 
-			// Check if filepath contains relative components that move outside the downloads directory
-			if (normalizedPath.string().find(downloadsDir.string()) != 0)
+			if (!resolveWithinDownloads(getDownloadsDir(), filepath, normalizedPath, ignoredErr))
 			{
 				errors.push_back("Invalid path: " + filepath);
 			}
@@ -2561,14 +2559,23 @@ void PluginJsHandler::JS_DROP_FOLDER(const Json &params, std::string &out_jsonRe
 {
 	const auto &filepath = params["param2"].string_value();
 
-	std::filesystem::path downloadsDir = std::filesystem::path(getDownloadsDir());
-	std::filesystem::path fullPath = downloadsDir / filepath;
-	std::filesystem::path normalizedPath = fullPath.lexically_normal();
+	const std::wstring downloadsDir = getDownloadsDir();
+	std::filesystem::path normalizedPath;
+	std::string ignoredErr;
 
-	// Check if filepath contains relative components that move outside the downloads directory
-	if (normalizedPath.string().find(downloadsDir.string()) != 0)
+	auto trimSeparators = [](std::wstring s) {
+		while (!s.empty() && (s.back() == L'\\' || s.back() == L'/'))
+			s.pop_back();
+		return s;
+	};
+
+	if (!resolveWithinDownloads(downloadsDir, filepath, normalizedPath, ignoredErr))
 	{
 		out_jsonReturn = Json(Json::object({{"error", "Invalid path: " + filepath}})).dump();
+	}
+	else if (_wcsicmp(trimSeparators(normalizedPath.wstring()).c_str(), trimSeparators(std::filesystem::path(downloadsDir).lexically_normal().wstring()).c_str()) == 0)
+	{
+		out_jsonReturn = Json(Json::object({{"error", "Refusing to delete the Streamlabs folder itself: " + filepath}})).dump();
 	}
 	else
 	{
@@ -4965,6 +4972,13 @@ bool PluginJsHandler::resolveWithinDownloads(const std::wstring &downloadsDir, c
 	if (inputPath.empty())
 	{
 		out_error = "Invalid path: (empty)";
+		return false;
+	}
+
+	// Win32 stops at an embedded NUL, so "\0x" would reach the filesystem as the root itself.
+	if (inputPath.find('\0') != std::string::npos)
+	{
+		out_error = "Invalid path (contains a NUL character)";
 		return false;
 	}
 
