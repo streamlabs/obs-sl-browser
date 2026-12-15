@@ -422,6 +422,12 @@ void PluginJsHandler::executeApiRequest(const std::string &funcName, const std::
 		case JavascriptApi::JS_DUALOUTPUT_START_STREAM: JS_DUALOUTPUT_START_STREAM(jsonParams,jsonReturnStr); break;
 		case JavascriptApi::JS_DUALOUTPUT_STOP_STREAM: JS_DUALOUTPUT_STOP_STREAM(jsonParams,jsonReturnStr); break;
 		case JavascriptApi::JS_DUALOUTPUT_REMOVE_SCENE: JS_DUALOUTPUT_REMOVE_SCENE(jsonParams,jsonReturnStr); break;
+		case JavascriptApi::JS_DUALOUTPUT_SET_SCENE_LINK:
+			JS_DUALOUTPUT_SET_SCENE_LINK(jsonParams, jsonReturnStr);
+			break;
+		case JavascriptApi::JS_DUALOUTPUT_GET_SCENE_LINKS:
+			JS_DUALOUTPUT_GET_SCENE_LINKS(jsonParams, jsonReturnStr);
+			break;
 		case JavascriptApi::JS_DOWNLOAD_FILE: JS_DOWNLOAD_FILE(jsonParams, jsonReturnStr); break;
 		case JavascriptApi::JS_READ_FILE: JS_READ_FILE(jsonParams, jsonReturnStr); break;
 		case JavascriptApi::JS_DELETE_FILES: JS_DELETE_FILES(jsonParams, jsonReturnStr); break;
@@ -4609,6 +4615,23 @@ static std::string dualSuccess()
 	return Json(Json::object({{"status", "success"}})).dump();
 }
 
+static Json dualSceneLinksJson()
+{
+	std::vector<Json> links;
+
+	for (const SlDualResolvedSceneLink &link : SlDualOutput::instance().sceneLinks())
+	{
+		links.push_back(Json::object({
+			{"main_scene", link.mainName},
+			{"main_uuid", link.mainUuid},
+			{"vertical_scene", link.verticalName},
+			{"vertical_uuid", link.verticalUuid},
+		}));
+	}
+
+	return links;
+}
+
 // Marshals to the UI thread and runs fn there, like every other handler in this file.
 template<typename Fn> static void onUiThread(Fn &&fn)
 {
@@ -4655,15 +4678,17 @@ void PluginJsHandler::JS_DUALOUTPUT_GET_STATE(const json11::Json &params, std::s
 		}
 
 		out_jsonReturn = Json(Json::object({
-			{"available", dual.available()},
-			{"enabled", cfg.enabled},
-			{"canvas", Json::object({{"width", static_cast<int>(cfg.canvasWidth)}, {"height", static_cast<int>(cfg.canvasHeight)}})},
-			{"active_scene", dual.activeSceneName()},
-			{"scenes", scenes},
-			{"stream_state", dual.streamState()},
-			{"output_mode", slDualOutputModeToString(cfg.outputMode)},
-			{"eb_available", ebAvailable},
-		})).dump();
+					      {"available", dual.available()},
+					      {"enabled", cfg.enabled},
+					      {"canvas", Json::object({{"width", static_cast<int>(cfg.canvasWidth)}, {"height", static_cast<int>(cfg.canvasHeight)}})},
+					      {"active_scene", dual.activeSceneName()},
+					      {"scenes", scenes},
+					      {"scene_links", dualSceneLinksJson()},
+					      {"stream_state", dual.streamState()},
+					      {"output_mode", slDualOutputModeToString(cfg.outputMode)},
+					      {"eb_available", ebAvailable},
+				      }))
+					 .dump();
 	});
 }
 
@@ -5027,6 +5052,57 @@ void PluginJsHandler::JS_DUALOUTPUT_REMOVE_SCENE(const json11::Json &params, std
 
 		// The canvas refuses to drop its last scene, which is the usual reason this fails.
 		out_jsonReturn = dual.sceneRemove(scene_name) ? dualSuccess() : Json(Json::object({{"error", "Failed to remove scene " + scene_name}})).dump();
+	});
+}
+
+void PluginJsHandler::JS_DUALOUTPUT_SET_SCENE_LINK(const json11::Json &params, std::string &out_jsonReturn)
+{
+	if (!params["param2"].is_string() || params["param2"].string_value().empty())
+	{
+		out_jsonReturn = Json(Json::object({{"error", "param2 (mainScene) must be a non-empty string"}})).dump();
+		return;
+	}
+
+	// "" removes the link, so it has to be an explicit string rather than an omitted argument.
+	if (!params["param3"].is_string())
+	{
+		out_jsonReturn = Json(Json::object({{"error", "param3 (verticalScene) must be a string"}})).dump();
+		return;
+	}
+
+	std::string main_name = params["param2"].string_value();
+	std::string vertical_name = params["param3"].string_value();
+
+	onUiThread([main_name, vertical_name, &out_jsonReturn]() {
+		switch (SlDualOutput::instance().setSceneLink(main_name, vertical_name))
+		{
+		case SlDualSceneLinkResult::Ok:
+			out_jsonReturn = dualSuccess();
+			break;
+		case SlDualSceneLinkResult::MainNotFound:
+			out_jsonReturn = Json(Json::object({{"error", "Did not find a main-canvas scene with name " + main_name}})).dump();
+			break;
+		case SlDualSceneLinkResult::VerticalNotFound:
+			out_jsonReturn = Json(Json::object({{"error", "Did not find a vertical scene with name " + vertical_name}})).dump();
+			break;
+		case SlDualSceneLinkResult::Unavailable:
+		default:
+			out_jsonReturn = dualUnavailableError();
+			break;
+		}
+	});
+}
+
+void PluginJsHandler::JS_DUALOUTPUT_GET_SCENE_LINKS(const json11::Json &params, std::string &out_jsonReturn)
+{
+	onUiThread([&out_jsonReturn]() {
+		if (!SlDualOutput::instance().available())
+		{
+			out_jsonReturn = dualUnavailableError();
+			return;
+		}
+
+		out_jsonReturn = Json(Json::object({{"links", dualSceneLinksJson()}})).dump();
 	});
 }
 

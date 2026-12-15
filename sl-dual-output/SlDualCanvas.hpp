@@ -58,6 +58,10 @@ public:
 	std::vector<std::string> sceneNames() const;
 	std::string activeSceneName() const;
 
+	// Empty when no scene matches.
+	std::string sceneUuid(const std::string &name) const;
+	std::string sceneNameByUuid(const std::string &uuid) const;
+
 	// Borrowed, UI thread only: the pointer is only valid while nothing swaps the active scene,
 	// which is the caller's own thread.
 	obs_scene_t *activeScene() const;

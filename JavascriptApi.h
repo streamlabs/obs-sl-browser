@@ -102,6 +102,8 @@ public:
 		JS_DUALOUTPUT_START_STREAM,
 		JS_DUALOUTPUT_STOP_STREAM,
 		JS_DUALOUTPUT_REMOVE_SCENE,
+		JS_DUALOUTPUT_SET_SCENE_LINK,
+		JS_DUALOUTPUT_GET_SCENE_LINKS,
 		JS_BROWSERSOURCE_SEND_MESSAGE,
 		JS_PATH_JOIN,
 		JS_GET_ENV_VAR,
@@ -608,6 +610,13 @@ public:
 			*	trailing, optional @canvas argument - "" or omitted means the main canvas, "vertical" means this one.
 			*	An unrecognised value resolves nothing rather than falling back to main, so a typo cannot silently
 			*	edit the wrong canvas. Scene names may repeat across canvases without colliding.
+			*	Vertical scenes are composed independently. A main scene may be linked to one vertical scene
+			*	(dualoutput_setSceneLink): whenever OBS's program scene becomes a linked main scene - scenes dock,
+			*	hotkey, studio mode take, or this api - the vertical canvas starts its own transition to the linked
+			*	scene as the main transition starts. Its own transition type and duration apply, so the two can land
+			*	at different times. A T-bar drag switches it when the drag completes. An unlinked main scene leaves
+			*	it where it is. This holds while dual output is disabled too, and the vertical canvas is brought in
+			*	line with the program scene's link whenever it attaches (load, collection switch) or is enabled.
 			*
 			* The canvas is detached while a scene collection loads or switches, and dual output calls answer
 			*	{ "error": "Dual output unavailable" } during that window. Gate setup on dualoutput_getState().available.
@@ -615,7 +624,7 @@ public:
 
 			// .(@function(arg1))
 			//		Example arg1 = { "available": bool, "enabled": bool, "canvas": { "width": 1080, "height": 1920 },
-			//			"active_scene": ".", "scenes": [ "." ], "stream_state": "idle|starting|live|reconnecting|stopping",
+			//			"active_scene": ".", "scenes": [ "." ], "scene_links": [ ... as dualoutput_getSceneLinks ], "stream_state": "idle|starting|live|reconnecting|stopping",
 			//			"output_mode": "rtmp|enhanced_broadcasting", "eb_available": bool }
 			//	'available' is false until the canvas is attached; everything else is still readable before then.
 			//	'eb_available' reports whether the main stream is using OBS multitrack, without which
@@ -682,6 +691,18 @@ public:
 			// .(@function(arg1), @sceneName)
 			//	Removes a scene from the vertical canvas. Fails on the last remaining scene.
 			{"dualoutput_removeScene", JS_DUALOUTPUT_REMOVE_SCENE},
+
+			// .(@function(arg1), @mainSceneName, @verticalSceneName)
+			//	Links a main-canvas scene to a vertical scene; several main scenes may share one vertical scene.
+			//	Setting a link replaces the main scene's previous one, and "" as verticalSceneName removes it.
+			//	Linking the scene that is on program switches the vertical canvas at once; unlinking never switches.
+			//	Links are saved per scene collection by scene uuid, so they survive renames, and are dropped when either scene is deleted.
+			{"dualoutput_setSceneLink", JS_DUALOUTPUT_SET_SCENE_LINK},
+
+			// .(@function(arg1))
+			//		Example arg1 = { "links": [ { "main_scene": ".", "main_uuid": ".", "vertical_scene": ".", "vertical_uuid": "." } ] }
+			//	dualoutput_getState().scene_links holds the same list. A change to the links sends no event.
+			{"dualoutput_getSceneLinks", JS_DUALOUTPUT_GET_SCENE_LINKS},
 
 			/***
 			* Browser sources
