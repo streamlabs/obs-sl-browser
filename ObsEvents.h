@@ -90,6 +90,7 @@ private:
 
 	static void onSourceCreate(void *data, calldata_t *params);
 	static void onSourceRemove(void *data, calldata_t *params);
+	static void onSourceDestroy(void *data, calldata_t *params);
 	static void onSourceRename(void *data, calldata_t *params);
 	static void onSourceUpdate(void *data, calldata_t *params);
 	static void onSceneDestroy(void *data, calldata_t *params);
