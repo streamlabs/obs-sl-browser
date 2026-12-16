@@ -64,9 +64,13 @@ export default {
 		};
 
 		const switched = async (collection) => {
-			await cdp.call("obs_add_scene_collection", collection);
+			const added = await cdp.call("obs_add_scene_collection", collection);
+			if (added?.error) return `obs_add_scene_collection '${collection}': ${added.error}`;
 
 			if (!(await attached())) return `the canvas did not re-attach in '${collection}': ${JSON.stringify(await state()).slice(0, 200)}`;
+
+			const current = (await cdp.call("obs_get_current_scene_collection")).name;
+			if (current !== collection) return `'${collection}' is not the current collection, '${current}' is`;
 			if ((await state()).collection_clear_failed !== false) return `collection_clear_failed is ${JSON.stringify((await state()).collection_clear_failed)}`;
 		};
 
@@ -80,7 +84,14 @@ export default {
 			});
 
 			// the destructive setup happens in a scratch collection, so the original keeps its scenes
-			await r.step("a collection switch away from the original collection completes", () => switched(`__slt_cs_setup_${RUN}`));
+			const setup = await r.step("a collection switch away from the original collection completes", () => switched(`__slt_cs_setup_${RUN}`));
+
+			// without the scratch collection the setup below would land in the original
+			if (setup.status !== "pass")
+			{
+				r.skip("the populated and mid-fade switches", "the scratch collection was not selected");
+				return r.list;
+			}
 
 			await r.step("a collection switch away from a populated active vertical scene completes", async () => {
 				const why = await populate("__slt_cs_live", `__slt_cs_a_${RUN}_`);
