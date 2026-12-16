@@ -12,18 +12,146 @@
 #include <util/platform.h>
 
 #include <QApplication>
+#include <QDataStream>
+#include <QDockWidget>
+#include <QIODevice>
+#include <QMainWindow>
 #include <QMetaObject>
+#include <QScreen>
 #include <QThread>
+#include <QTimer>
+#include <QWindow>
 
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
+#include <sstream>
 
 static const char *kSaveKey = "sl-dual-output";
 static const char *kPreviewDockId = "sl-dual-output-dock";
 static const char *kScenesDockId = "sl-dual-output-scenes-dock";
 static const char *kSourcesDockId = "sl-dual-output-sources-dock";
 static const char *kTransitionsDockId = "sl-dual-output-transitions-dock";
+static const char *kDockIds[] = {kPreviewDockId, kScenesDockId, kSourcesDockId, kTransitionsDockId};
+
+// Docks that were open when they were hidden for being disabled, kept in user.ini beside DockState.
+static const char *kRestoreSection = "SlDualOutput";
+static const char *kRestoreKey = "DocksToRestore";
+
+static QDockWidget *dockFrame(const char *id)
+{
+	auto *main = static_cast<QMainWindow *>(obs_frontend_get_main_window());
+	return main ? main->findChild<QDockWidget *>(id, Qt::FindDirectChildrenOnly) : nullptr;
+}
+
+// Floating size for a dock with no saved place. The preview holds a 9:16 picture 360 wide plus its control row.
+static QSize defaultDockSize(const QString &id)
+{
+	if (id == kPreviewDockId)
+		return {360, 700};
+	if (id == kTransitionsDockId)
+		return {300, 200};
+	return {300, 400};
+}
+
+// OBS creates plugin docks at QWidget's default size, so a floating dock this narrow was never sized.
+static const int kUnsizedFloatingWidth = 150;
+
+static bool savedInDockState(const char *id)
+{
+	config_t *cfg = obs_frontend_get_user_config();
+	const char *state = cfg ? config_get_string(cfg, "BasicWindow", "DockState") : nullptr;
+
+	if (!state)
+		return false;
+
+	QByteArray name;
+	QDataStream stream(&name, QIODevice::WriteOnly);
+	stream << QString::fromUtf8(id);
+	return QByteArray::fromBase64(state).contains(name);
+}
+
+static void placeAtDefault(QDockWidget *frame)
+{
+	QWidget *main = static_cast<QWidget *>(obs_frontend_get_main_window());
+	const int index = (int)(std::find_if(std::begin(kDockIds), std::end(kDockIds), [frame](const char *id) { return frame->objectName() == id; }) - std::begin(kDockIds));
+	const QRect screen = main->screen() ? main->screen()->availableGeometry() : QRect();
+	QSize size = defaultDockSize(frame->objectName());
+
+	if (screen.isValid())
+		size.setHeight(std::min(size.height(), screen.height() * 9 / 10));
+
+	// Cascaded around the main window's centre so the four never stack exactly.
+	const int step = 32;
+	QRect rect({0, 0}, size);
+	rect.moveCenter(main->geometry().center() + QPoint(step, step) * (index - 1));
+
+	if (screen.isValid())
+		rect.moveTo(std::clamp(rect.x(), screen.left(), screen.right() - rect.width()), std::clamp(rect.y(), screen.top(), screen.bottom() - rect.height()));
+
+	frame->setFloating(true);
+	frame->setGeometry(rect);
+
+	// A hidden widget keeps new geometry to itself; native events Reset Docks left pending would restore the window's old one.
+	if (QWindow *window = frame->windowHandle())
+		window->setGeometry(rect);
+
+	blog(LOG_INFO, SL_DUAL_LOG_PREFIX "%s placed at its default floating size %dx%d", frame->objectName().toUtf8().constData(), rect.width(), rect.height());
+}
+
+// Runs once DockState is applied: docks it never saved, or saved at OBS's unsized default, get a usable floating place.
+static void placeDocksWithoutSavedPlacement()
+{
+	for (const char *id : kDockIds)
+	{
+		QDockWidget *frame = dockFrame(id);
+
+		if (frame && (!savedInDockState(id) || (frame->isFloating() && frame->width() < kUnsizedFloatingWidth)))
+			placeAtDefault(frame);
+	}
+}
+
+static std::vector<std::string> rememberedDockIds()
+{
+	std::vector<std::string> ids;
+	config_t *cfg = obs_frontend_get_user_config();
+	const char *value = cfg ? config_get_string(cfg, kRestoreSection, kRestoreKey) : nullptr;
+
+	if (!value)
+		return ids;
+
+	std::stringstream stream(value);
+	std::string id;
+
+	while (std::getline(stream, id, ','))
+	{
+		if (!id.empty())
+			ids.push_back(id);
+	}
+
+	return ids;
+}
+
+static void storeRememberedDockIds(const std::vector<std::string> &ids)
+{
+	config_t *cfg = obs_frontend_get_user_config();
+
+	if (!cfg)
+		return;
+
+	if (ids.empty())
+	{
+		config_remove_value(cfg, kRestoreSection, kRestoreKey);
+		return;
+	}
+
+	std::string joined;
+
+	for (const std::string &id : ids)
+		joined += (joined.empty() ? "" : ",") + id;
+
+	config_set_string(cfg, kRestoreSection, kRestoreKey, joined.c_str());
+}
 
 static void frontendEventThunk(enum obs_frontend_event event, void *data)
 {
@@ -65,6 +193,8 @@ bool SlDualController::init()
 	if (currentScene)
 		obs_source_release(currentScene);
 
+	m_frontendLoaded = frontendLoaded;
+
 	if (frontendLoaded)
 		ensureCanvas();
 
@@ -80,8 +210,8 @@ bool SlDualController::init()
 			Qt::QueuedConnection);
 	});
 
-	if (config.enabled)
-		createDocks();
+	createDocks();
+	syncDocksToEnabled();
 
 	obs_frontend_add_event_callback(frontendEventThunk, this);
 	obs_frontend_add_save_callback(saveThunk, this);
@@ -288,11 +418,11 @@ bool SlDualController::setEnabled(bool enabled)
 		if (output)
 			output->hardStop();
 
-		removeDocks();
+		hideDocks();
 	}
 	else
 	{
-		createDocks();
+		showDocks();
 		refreshSceneUi();
 		refreshTransitionUi();
 
@@ -973,6 +1103,15 @@ void SlDualController::onFrontendEvent(enum obs_frontend_event event)
 		break;
 	}
 	case OBS_FRONTEND_EVENT_FINISHED_LOADING: {
+		m_frontendLoaded = true;
+		placeDocksWithoutSavedPlacement();
+
+		// DockState is applied by now. It may have shown a dock while disabled, or hidden one a previous disabled session remembered.
+		if (m_docksHidden)
+			rememberAndHideOpenDocks();
+		else
+			restoreRememberedDocks();
+
 		ensureCanvas();
 		refreshSceneUi();
 		break;
@@ -1027,10 +1166,7 @@ void SlDualController::onCollectionChanged()
 {
 	// The save callback has already applied this collection's settings to `config` during load, defaults
 	// included, so `enabled` can differ from the collection we came from and the docks have to follow it.
-	if (config.enabled && !dock)
-		createDocks();
-	else if (!config.enabled && dock)
-		removeDocks();
+	syncDocksToEnabled();
 
 	ensureCanvas();
 	refreshSceneUi();
@@ -1417,6 +1553,8 @@ void SlDualController::createDocks()
 		return;
 	}
 
+	setUpDockFrame(dockFrame(kPreviewDockId), kPreviewDockId);
+
 	scenesDock = new SlDualScenesDock(*this);
 
 	if (!obs_frontend_add_dock_by_id(kScenesDockId, "Vertical Scenes", scenesDock))
@@ -1425,6 +1563,8 @@ void SlDualController::createDocks()
 		delete scenesDock;
 		scenesDock = nullptr;
 	}
+	else
+		setUpDockFrame(dockFrame(kScenesDockId), kScenesDockId);
 
 	sourcesDock = new SlDualSourcesDock(*this, dock->preview());
 
@@ -1434,6 +1574,8 @@ void SlDualController::createDocks()
 		delete sourcesDock;
 		sourcesDock = nullptr;
 	}
+	else
+		setUpDockFrame(dockFrame(kSourcesDockId), kSourcesDockId);
 
 	transitionsDock = new SlDualTransitionsDock(*this);
 
@@ -1442,6 +1584,121 @@ void SlDualController::createDocks()
 		blog(LOG_ERROR, SL_DUAL_LOG_PREFIX "failed to add transitions dock");
 		delete transitionsDock;
 		transitionsDock = nullptr;
+	}
+	else
+		setUpDockFrame(dockFrame(kTransitionsDockId), kTransitionsDockId);
+}
+
+void SlDualController::setUpDockFrame(QDockWidget *frame, const char *id)
+{
+	if (!frame)
+		return;
+
+	if (!m_frontendLoaded)
+	{
+		// Qt restores a dock saved docked-after-its-X with close() alone, so one OBS added floating would stay floating.
+		// The size is what Reset Docks floats a never laid out dock at; real placement waits for FINISHED_LOADING.
+		frame->resize(defaultDockSize(frame->objectName()));
+		frame->setFloating(false);
+	}
+	else if (!static_cast<QMainWindow *>(obs_frontend_get_main_window())->restoreDockWidget(frame))
+	{
+		placeAtDefault(frame);
+	}
+
+	// Out-of-band shows while disabled (the web UI, DockState, Reset Docks) are hidden again and remembered.
+	QObject::connect(frame, &QDockWidget::visibilityChanged, frame, [this, frame, id](bool visible) {
+		if (!visible || !m_docksHidden || !m_frontendLoaded)
+			return;
+
+		QTimer::singleShot(0, frame, [this, frame, id]() {
+			if (!m_docksHidden || frame->isHidden())
+				return;
+
+			std::vector<std::string> ids = rememberedDockIds();
+
+			if (std::find(ids.begin(), ids.end(), id) == ids.end())
+				ids.push_back(id);
+
+			storeRememberedDockIds(ids);
+			frame->setVisible(false);
+		});
+	});
+}
+
+void SlDualController::syncDocksToEnabled()
+{
+	if (config.enabled)
+		showDocks();
+	else
+		hideDocks();
+}
+
+void SlDualController::hideDocks()
+{
+	if (!m_docksHidden)
+	{
+		m_docksHidden = true;
+		setDockMenuEntriesVisible(false);
+		blog(LOG_INFO, SL_DUAL_LOG_PREFIX "docks hidden while disabled");
+	}
+
+	if (m_frontendLoaded)
+		rememberAndHideOpenDocks();
+}
+
+void SlDualController::showDocks()
+{
+	if (!m_docksHidden)
+		return;
+
+	m_docksHidden = false;
+	setDockMenuEntriesVisible(true);
+
+	if (m_frontendLoaded)
+		restoreRememberedDocks();
+}
+
+void SlDualController::rememberAndHideOpenDocks()
+{
+	// Union with what is stored: at startup a stale DockState must not wipe the set.
+	std::vector<std::string> ids = rememberedDockIds();
+
+	for (const char *id : kDockIds)
+	{
+		QDockWidget *frame = dockFrame(id);
+
+		// isHidden, not isVisible: a background tab is not visible but is open.
+		if (!frame || frame->isHidden())
+			continue;
+
+		if (std::find(ids.begin(), ids.end(), id) == ids.end())
+			ids.push_back(id);
+
+		// Not close(): that makes OBSDock warn about closing docks.
+		frame->setVisible(false);
+	}
+
+	storeRememberedDockIds(ids);
+}
+
+void SlDualController::restoreRememberedDocks()
+{
+	for (const std::string &id : rememberedDockIds())
+	{
+		if (QDockWidget *frame = dockFrame(id.c_str()))
+			frame->setVisible(true);
+	}
+
+	storeRememberedDockIds({});
+}
+
+void SlDualController::setDockMenuEntriesVisible(bool visible)
+{
+	for (const char *id : kDockIds)
+	{
+		if (QDockWidget *frame = dockFrame(id))
+			frame->toggleViewAction()->setVisible(visible);
 	}
 }
 
