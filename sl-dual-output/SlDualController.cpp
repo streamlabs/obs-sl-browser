@@ -79,7 +79,7 @@ static void placeAtDefault(QDockWidget *frame)
 	QSize size = defaultDockSize(frame->objectName());
 
 	if (screen.isValid())
-		size.setHeight(std::min(size.height(), screen.height() * 9 / 10));
+		size = size.boundedTo({screen.width(), screen.height() * 9 / 10});
 
 	// Cascaded around the main window's centre so the four never stack exactly.
 	const int step = 32;
@@ -87,7 +87,7 @@ static void placeAtDefault(QDockWidget *frame)
 	rect.moveCenter(main->geometry().center() + QPoint(step, step) * (index - 1));
 
 	if (screen.isValid())
-		rect.moveTo(std::clamp(rect.x(), screen.left(), screen.right() - rect.width()), std::clamp(rect.y(), screen.top(), screen.bottom() - rect.height()));
+		rect.moveTo(std::clamp(rect.x(), screen.left(), screen.left() + screen.width() - rect.width()), std::clamp(rect.y(), screen.top(), screen.top() + screen.height() - rect.height()));
 
 	frame->setFloating(true);
 	frame->setGeometry(rect);
@@ -212,6 +212,10 @@ bool SlDualController::init()
 
 	createDocks();
 	syncDocksToEnabled();
+
+	// Loaded already, so no FINISHED_LOADING will restore what a disabled session left hidden.
+	if (m_frontendLoaded && !m_docksHidden)
+		restoreRememberedDocks();
 
 	obs_frontend_add_event_callback(frontendEventThunk, this);
 	obs_frontend_add_save_callback(saveThunk, this);
