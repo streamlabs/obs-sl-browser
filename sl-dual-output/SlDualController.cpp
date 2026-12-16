@@ -12,18 +12,146 @@
 #include <util/platform.h>
 
 #include <QApplication>
+#include <QDataStream>
+#include <QDockWidget>
+#include <QIODevice>
+#include <QMainWindow>
 #include <QMetaObject>
+#include <QScreen>
 #include <QThread>
+#include <QTimer>
+#include <QWindow>
 
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
+#include <sstream>
 
 static const char *kSaveKey = "sl-dual-output";
 static const char *kPreviewDockId = "sl-dual-output-dock";
 static const char *kScenesDockId = "sl-dual-output-scenes-dock";
 static const char *kSourcesDockId = "sl-dual-output-sources-dock";
 static const char *kTransitionsDockId = "sl-dual-output-transitions-dock";
+static const char *kDockIds[] = {kPreviewDockId, kScenesDockId, kSourcesDockId, kTransitionsDockId};
+
+// Docks that were open when they were hidden for being disabled, kept in user.ini beside DockState.
+static const char *kRestoreSection = "SlDualOutput";
+static const char *kRestoreKey = "DocksToRestore";
+
+static QDockWidget *dockFrame(const char *id)
+{
+	auto *main = static_cast<QMainWindow *>(obs_frontend_get_main_window());
+	return main ? main->findChild<QDockWidget *>(id, Qt::FindDirectChildrenOnly) : nullptr;
+}
+
+// Floating size for a dock with no saved place. The preview holds a 9:16 picture 360 wide plus its control row.
+static QSize defaultDockSize(const QString &id)
+{
+	if (id == kPreviewDockId)
+		return {360, 700};
+	if (id == kTransitionsDockId)
+		return {300, 200};
+	return {300, 400};
+}
+
+// OBS creates plugin docks at QWidget's default size, so a floating dock this narrow was never sized.
+static const int kUnsizedFloatingWidth = 150;
+
+static bool savedInDockState(const char *id)
+{
+	config_t *cfg = obs_frontend_get_user_config();
+	const char *state = cfg ? config_get_string(cfg, "BasicWindow", "DockState") : nullptr;
+
+	if (!state)
+		return false;
+
+	QByteArray name;
+	QDataStream stream(&name, QIODevice::WriteOnly);
+	stream << QString::fromUtf8(id);
+	return QByteArray::fromBase64(state).contains(name);
+}
+
+static void placeAtDefault(QDockWidget *frame)
+{
+	QWidget *main = static_cast<QWidget *>(obs_frontend_get_main_window());
+	const int index = (int)(std::find_if(std::begin(kDockIds), std::end(kDockIds), [frame](const char *id) { return frame->objectName() == id; }) - std::begin(kDockIds));
+	const QRect screen = main->screen() ? main->screen()->availableGeometry() : QRect();
+	QSize size = defaultDockSize(frame->objectName());
+
+	if (screen.isValid())
+		size = size.boundedTo({screen.width(), screen.height() * 9 / 10});
+
+	// Cascaded around the main window's centre so the four never stack exactly.
+	const int step = 32;
+	QRect rect({0, 0}, size);
+	rect.moveCenter(main->geometry().center() + QPoint(step, step) * (index - 1));
+
+	if (screen.isValid())
+		rect.moveTo(std::clamp(rect.x(), screen.left(), screen.left() + screen.width() - rect.width()), std::clamp(rect.y(), screen.top(), screen.top() + screen.height() - rect.height()));
+
+	frame->setFloating(true);
+	frame->setGeometry(rect);
+
+	// A hidden widget keeps new geometry to itself; native events Reset Docks left pending would restore the window's old one.
+	if (QWindow *window = frame->windowHandle())
+		window->setGeometry(rect);
+
+	blog(LOG_INFO, SL_DUAL_LOG_PREFIX "%s placed at its default floating size %dx%d", frame->objectName().toUtf8().constData(), rect.width(), rect.height());
+}
+
+// Runs once DockState is applied: docks it never saved, or saved at OBS's unsized default, get a usable floating place.
+static void placeDocksWithoutSavedPlacement()
+{
+	for (const char *id : kDockIds)
+	{
+		QDockWidget *frame = dockFrame(id);
+
+		if (frame && (!savedInDockState(id) || (frame->isFloating() && frame->width() < kUnsizedFloatingWidth)))
+			placeAtDefault(frame);
+	}
+}
+
+static std::vector<std::string> rememberedDockIds()
+{
+	std::vector<std::string> ids;
+	config_t *cfg = obs_frontend_get_user_config();
+	const char *value = cfg ? config_get_string(cfg, kRestoreSection, kRestoreKey) : nullptr;
+
+	if (!value)
+		return ids;
+
+	std::stringstream stream(value);
+	std::string id;
+
+	while (std::getline(stream, id, ','))
+	{
+		if (!id.empty())
+			ids.push_back(id);
+	}
+
+	return ids;
+}
+
+static void storeRememberedDockIds(const std::vector<std::string> &ids)
+{
+	config_t *cfg = obs_frontend_get_user_config();
+
+	if (!cfg)
+		return;
+
+	if (ids.empty())
+	{
+		config_remove_value(cfg, kRestoreSection, kRestoreKey);
+		return;
+	}
+
+	std::string joined;
+
+	for (const std::string &id : ids)
+		joined += (joined.empty() ? "" : ",") + id;
+
+	config_set_string(cfg, kRestoreSection, kRestoreKey, joined.c_str());
+}
 
 static void frontendEventThunk(enum obs_frontend_event event, void *data)
 {
@@ -65,6 +193,8 @@ bool SlDualController::init()
 	if (currentScene)
 		obs_source_release(currentScene);
 
+	m_frontendLoaded = frontendLoaded;
+
 	if (frontendLoaded)
 		ensureCanvas();
 
@@ -80,12 +210,17 @@ bool SlDualController::init()
 			Qt::QueuedConnection);
 	});
 
-	if (config.enabled)
-		createDocks();
+	createDocks();
+	syncDocksToEnabled();
+
+	// Loaded already, so no FINISHED_LOADING will restore what a disabled session left hidden.
+	if (m_frontendLoaded && !m_docksHidden)
+		restoreRememberedDocks();
 
 	obs_frontend_add_event_callback(frontendEventThunk, this);
 	obs_frontend_add_save_callback(saveThunk, this);
 	m_callbacksRegistered = true;
+	hookMainChannel();
 
 	blog(LOG_INFO, SL_DUAL_LOG_PREFIX "ready (canvas %ux%u%s)", config.canvasWidth, config.canvasHeight, canvas->valid() ? "" : ", attach deferred until collection load");
 	return true;
@@ -107,6 +242,20 @@ void SlDualController::ensureCanvas()
 		config.canvasHeight = created.height;
 
 		bool firstSeed = !config.seeded;
+
+		pruneSceneLinks();
+
+		// The on-air scene decides, so a linked one wins over the saved scene. Set before ensureScenes, which cuts without a transition.
+		const std::string onAirUuid = currentOnAirUuid();
+		const std::string linkedName = linkedVerticalName(onAirUuid);
+
+		if (!linkedName.empty())
+		{
+			blog(LOG_INFO, SL_DUAL_LOG_PREFIX "attach: following scene link to '%s'", linkedName.c_str());
+			config.activeScene = linkedName;
+		}
+
+		m_lastOnAirUuid = onAirUuid;
 
 		// seeds once or adopts scenes
 		canvas->ensureScenes(config);
@@ -146,6 +295,8 @@ void SlDualController::publishAvailability(const std::string &error)
 
 void SlDualController::shutdown()
 {
+	unhookMainChannel();
+
 	if (m_callbacksRegistered)
 	{
 		obs_frontend_remove_event_callback(frontendEventThunk, this);
@@ -216,6 +367,7 @@ void SlDualController::applySettings(const SlDualConfig &next)
 {
 	// Scene state is owned by the dock/editor; preserve it.
 	std::string activeScene = config.activeScene;
+	std::map<std::string, std::string> sceneLinks = std::move(config.sceneLinks);
 	bool wasEnabled = config.enabled;
 
 	// A running output cannot be resized under it. Sampled before the assignment below, and the old
@@ -228,6 +380,7 @@ void SlDualController::applySettings(const SlDualConfig &next)
 
 	config = next;
 	config.activeScene = activeScene;
+	config.sceneLinks = std::move(sceneLinks);
 
 	if (sizeLocked)
 	{
@@ -280,16 +433,23 @@ bool SlDualController::setEnabled(bool enabled)
 
 	if (!enabled)
 	{
-		if (output)
+		if (output && output->state() != SlDualStreamState::Idle)
+		{
 			output->hardStop();
+			onOutputState(SlDualStreamState::Idle, "Dual output disabled");
+		}
 
-		removeDocks();
+		hideDocks();
 	}
 	else
 	{
-		createDocks();
+		showDocks();
 		refreshSceneUi();
 		refreshTransitionUi();
+
+		// Links are followed while disabled too; this catches anything that was missed.
+		m_lastOnAirUuid = currentOnAirUuid();
+		followSceneLink(m_lastOnAirUuid, "enable");
 	}
 
 	// Releases the multitrack claim on the way out, and re-takes it on the way back in if the mode
@@ -532,6 +692,384 @@ void SlDualController::applyTransition()
 }
 
 /**
+* Scene links
+*/
+
+// A live, non-group scene on the main canvas. Rejects scenes of other canvases and arbitrary sources.
+static bool isLiveMainScene(obs_source_t *source)
+{
+	if (!source || !obs_source_is_scene(source) || obs_source_removed(source))
+		return false;
+
+	obs_canvas_t *owner = obs_source_get_canvas(source);
+	obs_canvas_t *main = obs_get_main_canvas();
+	bool isMain = owner && owner == main;
+
+	// Studio mode's private duplicates also claim the main canvas, but only the public scene is found by name.
+	if (isMain)
+	{
+		obs_source_t *named = obs_canvas_get_source_by_name(main, obs_source_get_name(source));
+		isMain = named == source;
+		obs_source_release(named);
+	}
+
+	obs_canvas_release(owner);
+	obs_canvas_release(main);
+	return isMain;
+}
+
+static bool isLiveMainSceneUuid(const std::string &uuid)
+{
+	if (uuid.empty())
+		return false;
+
+	obs_source_t *source = obs_get_source_by_uuid(uuid.c_str());
+	bool live = isLiveMainScene(source);
+
+	obs_source_release(source);
+	return live;
+}
+
+// Studio mode with duplicate scenes puts a private copy on air. It is named after the original, so it maps back by name;
+// the mapping is remembered because renaming the original leaves the copy with the old name.
+std::string SlDualController::resolveMainSceneUuid(const std::string &uuid, const std::string &name) const
+{
+	if (isLiveMainSceneUuid(uuid))
+		return uuid;
+
+	auto known = m_privateScenePublicUuid.find(uuid);
+
+	if (known != m_privateScenePublicUuid.end())
+	{
+		if (isLiveMainSceneUuid(known->second))
+			return known->second;
+
+		m_privateScenePublicUuid.erase(known);
+	}
+
+	if (name.empty())
+		return std::string();
+
+	obs_canvas_t *main = obs_get_main_canvas();
+	obs_source_t *scene = main ? obs_canvas_get_source_by_name(main, name.c_str()) : nullptr;
+	const char *sceneUuid = isLiveMainScene(scene) ? obs_source_get_uuid(scene) : nullptr;
+	std::string result = sceneUuid ? sceneUuid : "";
+
+	obs_source_release(scene);
+	obs_canvas_release(main);
+
+	if (!result.empty() && !uuid.empty())
+		m_privateScenePublicUuid[uuid] = result;
+
+	return result;
+}
+
+static void captureScene(obs_source_t *source, std::string &uuid, std::string &name)
+{
+	const char *sourceUuid = source ? obs_source_get_uuid(source) : nullptr;
+	const char *sourceName = source ? obs_source_get_name(source) : nullptr;
+
+	uuid = sourceUuid ? sourceUuid : "";
+	name = sourceName ? sourceName : "";
+}
+
+std::string SlDualController::currentOnAirUuid() const
+{
+	std::string uuid;
+	std::string name;
+
+	obs_source_t *output = obs_get_output_source(0);
+
+	if (output)
+	{
+		if (obs_source_get_type(output) == OBS_SOURCE_TYPE_TRANSITION)
+		{
+			// A fade to black has no active source, so nothing is on air to follow.
+			obs_source_t *active = obs_transition_get_active_source(output);
+
+			captureScene(active, uuid, name);
+			obs_source_release(active);
+		}
+		else
+		{
+			captureScene(output, uuid, name);
+		}
+
+		obs_source_release(output);
+	}
+	else if (obs_source_t *current = obs_frontend_get_current_scene())
+	{
+		captureScene(current, uuid, name);
+		obs_source_release(current);
+	}
+
+	return resolveMainSceneUuid(uuid, name);
+}
+
+std::string SlDualController::linkedVerticalName(const std::string &mainUuid) const
+{
+	auto link = config.sceneLinks.find(mainUuid);
+
+	if (link == config.sceneLinks.end() || !canvas || !canvas->valid() || !isLiveMainSceneUuid(mainUuid))
+		return std::string();
+
+	return canvas->sceneNameByUuid(link->second);
+}
+
+void SlDualController::followSceneLink(const std::string &mainUuid, const char *trigger)
+{
+	const std::string name = linkedVerticalName(mainUuid);
+
+	if (name.empty() || canvas->activeSceneName() == name)
+		return;
+
+	blog(LOG_INFO, SL_DUAL_LOG_PREFIX "following scene link to '%s' (%s)", name.c_str(), trigger);
+	sceneSetActive(name);
+}
+
+void SlDualController::pruneSceneLinks()
+{
+	size_t pruned = 0;
+
+	for (auto link = config.sceneLinks.begin(); link != config.sceneLinks.end();)
+	{
+		if (isLiveMainSceneUuid(link->first) && !canvas->sceneNameByUuid(link->second).empty())
+		{
+			++link;
+			continue;
+		}
+
+		link = config.sceneLinks.erase(link);
+		pruned++;
+	}
+
+	if (pruned)
+		blog(LOG_INFO, SL_DUAL_LOG_PREFIX "dropped %zu scene link(s) whose scene no longer exists", pruned);
+}
+
+SlDualSceneLinkResult SlDualController::setSceneLink(const std::string &mainName, const std::string &verticalName)
+{
+	if (!canvas || !canvas->valid())
+		return SlDualSceneLinkResult::Unavailable;
+
+	obs_source_t *mainScene = obs_get_source_by_name(mainName.c_str());
+	const char *mainUuidRaw = isLiveMainScene(mainScene) ? obs_source_get_uuid(mainScene) : nullptr;
+	const std::string mainUuid = mainUuidRaw ? mainUuidRaw : "";
+
+	obs_source_release(mainScene);
+
+	if (mainUuid.empty())
+		return SlDualSceneLinkResult::MainNotFound;
+
+	if (verticalName.empty())
+	{
+		config.sceneLinks.erase(mainUuid);
+		obs_frontend_save();
+		return SlDualSceneLinkResult::Ok;
+	}
+
+	const std::string verticalUuid = canvas->sceneUuid(verticalName);
+
+	if (verticalUuid.empty())
+		return SlDualSceneLinkResult::VerticalNotFound;
+
+	config.sceneLinks[mainUuid] = verticalUuid;
+	obs_frontend_save();
+
+	if (mainUuid == currentOnAirUuid())
+	{
+		m_lastOnAirUuid = mainUuid;
+		followSceneLink(mainUuid, "link set");
+	}
+
+	return SlDualSceneLinkResult::Ok;
+}
+
+std::vector<SlDualResolvedSceneLink> SlDualController::resolvedSceneLinks() const
+{
+	std::vector<SlDualResolvedSceneLink> links;
+
+	if (!canvas || !canvas->valid())
+		return links;
+
+	for (const auto &[mainUuid, verticalUuid] : config.sceneLinks)
+	{
+		obs_source_t *mainScene = obs_get_source_by_uuid(mainUuid.c_str());
+		const char *mainName = isLiveMainScene(mainScene) ? obs_source_get_name(mainScene) : nullptr;
+		const std::string verticalName = canvas->sceneNameByUuid(verticalUuid);
+
+		if (mainName && !verticalName.empty())
+			links.push_back({mainName, mainUuid, verticalName, verticalUuid});
+
+		obs_source_release(mainScene);
+	}
+
+	return links;
+}
+
+void SlDualController::onProgramSceneChanged()
+{
+	if (!canvas || !canvas->valid())
+		return;
+
+	const std::string uuid = currentOnAirUuid();
+
+	if (uuid.empty() || uuid == m_lastOnAirUuid)
+		return;
+
+	m_lastOnAirUuid = uuid;
+	followSceneLink(uuid, "scene change");
+}
+
+void SlDualController::onMainTransitionStarted(const std::string &destUuid, const std::string &destName)
+{
+	// A T-bar drag moves the transition by hand; the vertical switch waits for the drag to complete.
+	if (obs_frontend_preview_program_mode_active() && obs_frontend_get_tbar_position() > 0)
+		return;
+
+	followOnAirScene(destUuid, destName, "transition start");
+}
+
+void SlDualController::onMainTransitionStopped()
+{
+	// Read the settled channel: transition_stop fires before a cancelled T-bar drag resets to its source scene.
+	followOnAirScene(currentOnAirUuid(), std::string(), "transition stop");
+}
+
+void SlDualController::followOnAirScene(const std::string &uuid, const std::string &name, const char *trigger)
+{
+	if (!canvas || !canvas->valid())
+		return;
+
+	const std::string target = resolveMainSceneUuid(uuid, name);
+
+	if (target.empty() || target == m_lastOnAirUuid)
+		return;
+
+	m_lastOnAirUuid = target;
+	followSceneLink(target, trigger);
+}
+
+void SlDualController::hookMainChannel()
+{
+	obs_canvas_t *main = obs_get_main_canvas();
+
+	if (!main)
+		return;
+
+	signal_handler_connect(obs_canvas_get_signal_handler(main), "channel_change", onMainChannelChange, this);
+	obs_canvas_release(main);
+	m_mainChannelHooked = true;
+
+	obs_source_t *current = obs_get_output_source(0);
+
+	{
+		std::lock_guard<std::mutex> lock(m_mainTransitionMutex);
+		rehookMainTransition(current);
+	}
+
+	obs_source_release(current);
+}
+
+void SlDualController::unhookMainChannel()
+{
+	if (m_mainChannelHooked)
+	{
+		m_mainChannelHooked = false;
+
+		if (obs_canvas_t *main = obs_get_main_canvas())
+		{
+			signal_handler_disconnect(obs_canvas_get_signal_handler(main), "channel_change", onMainChannelChange, this);
+			obs_canvas_release(main);
+		}
+	}
+
+	std::lock_guard<std::mutex> lock(m_mainTransitionMutex);
+	rehookMainTransition(nullptr);
+}
+
+void SlDualController::rehookMainTransition(obs_source_t *transition)
+{
+	if (m_hookedMainTransition)
+	{
+		if (obs_source_t *previous = obs_weak_source_get_source(m_hookedMainTransition))
+		{
+			signal_handler_t *handler = obs_source_get_signal_handler(previous);
+			signal_handler_disconnect(handler, "transition_start", onMainTransitionStart, nullptr);
+			signal_handler_disconnect(handler, "transition_stop", onMainTransitionStop, nullptr);
+			obs_source_release(previous);
+		}
+
+		obs_weak_source_release(m_hookedMainTransition);
+		m_hookedMainTransition = nullptr;
+	}
+
+	if (!transition || obs_source_get_type(transition) != OBS_SOURCE_TYPE_TRANSITION)
+		return;
+
+	signal_handler_t *handler = obs_source_get_signal_handler(transition);
+	signal_handler_connect(handler, "transition_start", onMainTransitionStart, nullptr);
+	signal_handler_connect(handler, "transition_stop", onMainTransitionStop, nullptr);
+	m_hookedMainTransition = obs_source_get_weak_source(transition);
+}
+
+// Runs under the canvas's channel mutex: only the source in params may be used, never obs_get_output_source().
+void SlDualController::onMainChannelChange(void *data, calldata_t *params)
+{
+	if (calldata_int(params, "channel") != 0)
+		return;
+
+	SlDualController *controller = static_cast<SlDualController *>(data);
+	obs_source_t *source = static_cast<obs_source_t *>(calldata_ptr(params, "source"));
+
+	std::lock_guard<std::mutex> lock(controller->m_mainTransitionMutex);
+	controller->rehookMainTransition(source);
+}
+
+// Any thread. The scene is captured here, since the transition may have moved on by the time the UI thread runs.
+void SlDualController::onMainTransitionStart(void *, calldata_t *params)
+{
+	obs_source_t *transition = static_cast<obs_source_t *>(calldata_ptr(params, "source"));
+	obs_source_t *destination = obs_transition_get_source(transition, OBS_TRANSITION_SOURCE_B);
+
+	// Fade to black has no incoming scene.
+	if (!destination)
+		return;
+
+	std::string destUuid;
+	std::string destName;
+
+	captureScene(destination, destUuid, destName);
+	obs_source_release(destination);
+
+	if (!qApp)
+		return;
+
+	QMetaObject::invokeMethod(
+		qApp,
+		[destUuid, destName]() {
+			if (SlDualController *controller = SlDualOutput::instance().m_controller.get())
+				controller->onMainTransitionStarted(destUuid, destName);
+		},
+		Qt::QueuedConnection);
+}
+
+// Also fires when a T-bar drag is cancelled, which emits no SCENE_CHANGED.
+void SlDualController::onMainTransitionStop(void *, calldata_t *)
+{
+	if (!qApp)
+		return;
+
+	QMetaObject::invokeMethod(
+		qApp,
+		[]() {
+			if (SlDualController *controller = SlDualOutput::instance().m_controller.get())
+				controller->onMainTransitionStopped();
+		},
+		Qt::QueuedConnection);
+}
+
+/**
 * Events
 */
 
@@ -562,6 +1100,17 @@ void SlDualController::onFrontendEvent(enum obs_frontend_event event)
 			stopStream();
 		break;
 	}
+	case OBS_FRONTEND_EVENT_SCENE_CHANGED: {
+		// Read a turn later: a forced switch emits this before the frontend updates its current scene.
+		QMetaObject::invokeMethod(
+			qApp,
+			[]() {
+				if (SlDualController *controller = SlDualOutput::instance().m_controller.get())
+					controller->onProgramSceneChanged();
+			},
+			Qt::QueuedConnection);
+		break;
+	}
 	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGING: {
 		onCollectionChanging();
 		break;
@@ -575,6 +1124,15 @@ void SlDualController::onFrontendEvent(enum obs_frontend_event event)
 		break;
 	}
 	case OBS_FRONTEND_EVENT_FINISHED_LOADING: {
+		m_frontendLoaded = true;
+		placeDocksWithoutSavedPlacement();
+
+		// DockState is applied by now. It may have shown a dock while disabled, or hidden one a previous disabled session remembered.
+		if (m_docksHidden)
+			rememberAndHideOpenDocks();
+		else
+			restoreRememberedDocks();
+
 		ensureCanvas();
 		refreshSceneUi();
 		break;
@@ -593,6 +1151,7 @@ void SlDualController::onCollectionChanging()
 {
 	// The frontend is about to destroy its canvases and this collection's scenes.
 	// Stop the output hard, quiesce the preview, drop canvas refs.
+	m_privateScenePublicUuid.clear();
 	// Read once: the two decisions below are not the same question. Anything not Idle has to be
 	// stopped before its canvas goes away, but Stopping must not come back afterwards - the user
 	// already asked for it to stop, and restarting it here would override that.
@@ -631,10 +1190,7 @@ void SlDualController::onCollectionChanged()
 {
 	// The save callback has already applied this collection's settings to `config` during load, defaults
 	// included, so `enabled` can differ from the collection we came from and the docks have to follow it.
-	if (config.enabled && !dock)
-		createDocks();
-	else if (!config.enabled && dock)
-		removeDocks();
+	syncDocksToEnabled();
 
 	ensureCanvas();
 	refreshSceneUi();
@@ -651,6 +1207,8 @@ void SlDualController::onExit()
 	if (m_exitCleanupDone)
 		return;
 	m_exitCleanupDone = true;
+
+	unhookMainChannel();
 
 	// Full teardown while the frontend is still alive (the collection was already saved: SaveProjectNow runs before OBS_FRONTEND_EVENT_EXIT).
 	// Holding canvas/scene refs into obs_module_unload extends libobs object lifetimes past the frontend's own teardown; release now,
@@ -771,7 +1329,7 @@ void SlDualController::saveProfileDestination() const
 obs_data_t *SlDualController::buildSaveData() const
 {
 	obs_data_t *d = obs_data_create();
-	obs_data_set_int(d, "version", 5);
+	obs_data_set_int(d, "version", 6);
 	obs_data_set_int(d, "canvas_width", config.canvasWidth);
 	obs_data_set_int(d, "canvas_height", config.canvasHeight);
 	obs_data_set_string(d, "active_scene", config.activeScene.c_str());
@@ -788,6 +1346,20 @@ obs_data_t *SlDualController::buildSaveData() const
 
 	obs_data_set_array(d, "scene_order", order);
 	obs_data_array_release(order);
+
+	obs_data_array_t *links = obs_data_array_create();
+
+	for (const auto &[mainUuid, verticalUuid] : config.sceneLinks)
+	{
+		obs_data_t *entry = obs_data_create();
+		obs_data_set_string(entry, "main_uuid", mainUuid.c_str());
+		obs_data_set_string(entry, "vertical_uuid", verticalUuid.c_str());
+		obs_data_array_push_back(links, entry);
+		obs_data_release(entry);
+	}
+
+	obs_data_set_array(d, "scene_links", links);
+	obs_data_array_release(links);
 
 	obs_data_set_string(d, "transition", config.transitionName.c_str());
 	obs_data_set_int(d, "transition_duration", config.transitionDurationMs);
@@ -860,6 +1432,27 @@ void SlDualController::applyLoadedData(obs_data_t *d)
 		}
 
 		obs_data_array_release(order);
+	}
+
+	// Absent (pre-v6 saves): no links.
+	obs_data_array_t *links = obs_data_get_array(d, "scene_links");
+
+	if (links)
+	{
+		size_t count = obs_data_array_count(links);
+
+		for (size_t i = 0; i < count; i++)
+		{
+			obs_data_t *entry = obs_data_array_item(links, i);
+			const char *mainUuid = obs_data_get_string(entry, "main_uuid");
+			const char *verticalUuid = obs_data_get_string(entry, "vertical_uuid");
+
+			if (mainUuid && *mainUuid && verticalUuid && *verticalUuid)
+				config.sceneLinks[mainUuid] = verticalUuid;
+			obs_data_release(entry);
+		}
+
+		obs_data_array_release(links);
 	}
 
 	obs_data_set_default_string(d, "transition", config.transitionName.c_str());
@@ -984,6 +1577,8 @@ void SlDualController::createDocks()
 		return;
 	}
 
+	setUpDockFrame(dockFrame(kPreviewDockId), kPreviewDockId);
+
 	scenesDock = new SlDualScenesDock(*this);
 
 	if (!obs_frontend_add_dock_by_id(kScenesDockId, "Vertical Scenes", scenesDock))
@@ -992,6 +1587,8 @@ void SlDualController::createDocks()
 		delete scenesDock;
 		scenesDock = nullptr;
 	}
+	else
+		setUpDockFrame(dockFrame(kScenesDockId), kScenesDockId);
 
 	sourcesDock = new SlDualSourcesDock(*this, dock->preview());
 
@@ -1001,6 +1598,8 @@ void SlDualController::createDocks()
 		delete sourcesDock;
 		sourcesDock = nullptr;
 	}
+	else
+		setUpDockFrame(dockFrame(kSourcesDockId), kSourcesDockId);
 
 	transitionsDock = new SlDualTransitionsDock(*this);
 
@@ -1009,6 +1608,121 @@ void SlDualController::createDocks()
 		blog(LOG_ERROR, SL_DUAL_LOG_PREFIX "failed to add transitions dock");
 		delete transitionsDock;
 		transitionsDock = nullptr;
+	}
+	else
+		setUpDockFrame(dockFrame(kTransitionsDockId), kTransitionsDockId);
+}
+
+void SlDualController::setUpDockFrame(QDockWidget *frame, const char *id)
+{
+	if (!frame)
+		return;
+
+	if (!m_frontendLoaded)
+	{
+		// Qt restores a dock saved docked-after-its-X with close() alone, so one OBS added floating would stay floating.
+		// The size is what Reset Docks floats a never laid out dock at; real placement waits for FINISHED_LOADING.
+		frame->resize(defaultDockSize(frame->objectName()));
+		frame->setFloating(false);
+	}
+	else if (!static_cast<QMainWindow *>(obs_frontend_get_main_window())->restoreDockWidget(frame))
+	{
+		placeAtDefault(frame);
+	}
+
+	// Out-of-band shows while disabled (the web UI, DockState, Reset Docks) are hidden again and remembered.
+	QObject::connect(frame, &QDockWidget::visibilityChanged, frame, [this, frame, id](bool visible) {
+		if (!visible || !m_docksHidden || !m_frontendLoaded)
+			return;
+
+		QTimer::singleShot(0, frame, [this, frame, id]() {
+			if (!m_docksHidden || frame->isHidden())
+				return;
+
+			std::vector<std::string> ids = rememberedDockIds();
+
+			if (std::find(ids.begin(), ids.end(), id) == ids.end())
+				ids.push_back(id);
+
+			storeRememberedDockIds(ids);
+			frame->setVisible(false);
+		});
+	});
+}
+
+void SlDualController::syncDocksToEnabled()
+{
+	if (config.enabled)
+		showDocks();
+	else
+		hideDocks();
+}
+
+void SlDualController::hideDocks()
+{
+	if (!m_docksHidden)
+	{
+		m_docksHidden = true;
+		setDockMenuEntriesVisible(false);
+		blog(LOG_INFO, SL_DUAL_LOG_PREFIX "docks hidden while disabled");
+	}
+
+	if (m_frontendLoaded)
+		rememberAndHideOpenDocks();
+}
+
+void SlDualController::showDocks()
+{
+	if (!m_docksHidden)
+		return;
+
+	m_docksHidden = false;
+	setDockMenuEntriesVisible(true);
+
+	if (m_frontendLoaded)
+		restoreRememberedDocks();
+}
+
+void SlDualController::rememberAndHideOpenDocks()
+{
+	// Union with what is stored: at startup a stale DockState must not wipe the set.
+	std::vector<std::string> ids = rememberedDockIds();
+
+	for (const char *id : kDockIds)
+	{
+		QDockWidget *frame = dockFrame(id);
+
+		// isHidden, not isVisible: a background tab is not visible but is open.
+		if (!frame || frame->isHidden())
+			continue;
+
+		if (std::find(ids.begin(), ids.end(), id) == ids.end())
+			ids.push_back(id);
+
+		// Not close(): that makes OBSDock warn about closing docks.
+		frame->setVisible(false);
+	}
+
+	storeRememberedDockIds(ids);
+}
+
+void SlDualController::restoreRememberedDocks()
+{
+	for (const std::string &id : rememberedDockIds())
+	{
+		if (QDockWidget *frame = dockFrame(id.c_str()))
+			frame->setVisible(true);
+	}
+
+	storeRememberedDockIds({});
+}
+
+void SlDualController::setDockMenuEntriesVisible(bool visible)
+{
+	for (const char *id : kDockIds)
+	{
+		if (QDockWidget *frame = dockFrame(id))
+			frame->toggleViewAction()->setVisible(visible);
 	}
 }
 

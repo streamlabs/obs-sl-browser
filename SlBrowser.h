@@ -6,6 +6,7 @@
 
 #include <QWidget>
 #include <atomic>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -141,7 +142,7 @@ private:
 	bool m_mainPageSuccess = false;
 	bool m_mainLoadingInProgress = false;
 	bool m_cefCreated = false;
-	std::string m_cefCachePath;
+	std::filesystem::path m_cefCachePath;
 
 	std::mutex m_mutex;
 	std::string m_lastError;
