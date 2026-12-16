@@ -187,12 +187,14 @@ export async function devtoolsUp(port) {
  *                         this the next start stops on the safe-mode modal and looks hung
  *   --multi               don't argue with an OBS the developer already has open
  *   --disable-updater     no network on the critical path
- *   --minimize-to-tray    keeps the OBS window off the desktop; SL_PLUGIN_TEST_OFFSCREEN does the same for ours
+ *   --minimize-to-tray    keeps the OBS window off the desktop; SL_PLUGIN_TEST_OFFSCREEN does the same for ours.
+ *                         Left out for showObs: docks on a hidden main window never become visible
  */
-export async function launchObs({ exe, pageUrl, collection, port, pidFile, timeoutMs = 120000, say = () => {}, onSpawn = () => {} }) {
+export async function launchObs({ exe, pageUrl, collection, port, pidFile, showObs = false, timeoutMs = 120000, say = () => {}, onSpawn = () => {} }) {
 	assertObsExe(exe);
 
-	const args = ["--portable", "--disable-shutdown-check", "--multi", "--disable-updater", "--minimize-to-tray"];
+	const args = ["--portable", "--disable-shutdown-check", "--multi", "--disable-updater"];
+	if (!showObs) args.push("--minimize-to-tray");
 	if (collection) args.push("--collection", collection);
 
 	say(`starting ${exe}`);
