@@ -94,6 +94,9 @@ public: // state shared with the docks, editor and source list
 	std::unique_ptr<SlDualStreamOutput> output;
 	std::unique_ptr<SlDualTransitions> transitions;
 
+	// True while a scene collection change is known not to have completed; see onCollectionCleanup.
+	bool collectionClearFailed = false;
+
 	// owned by the frontend once added
 	SlDualDock *dock = nullptr;
 	SlDualScenesDock *scenesDock = nullptr;
@@ -107,8 +110,12 @@ public: // frontend events (invoked by the registered callbacks)
 
 private: // event details
 	void onCollectionChanging();
+	void onCollectionCleanup();
 	void onCollectionChanged();
 	void onExit();
+
+	void scheduleCollectionChangeCheck(unsigned serial);
+	void checkCollectionChange(unsigned serial);
 
 	// (Re)creates/adopts the canvas and applies current config to it.
 	// Safe to call repeatedly; used at init, FINISHED_LOADING and collection changes, since the frontend owns canvas lifetime per collection.
@@ -195,6 +202,10 @@ private:
 	// DockState is applied only after the frontend has finished loading; until then docks are only flagged.
 	bool m_frontendLoaded = false;
 	bool m_restartOutputAfterCollectionChange = false;
+	bool m_collectionChangePending = false;
+	unsigned m_collectionChangeSerial = 0;
+	// Cleared at CLEANUP, set by the load callback; still clear at CHANGED means the collection had no file.
+	bool m_loadCallbackSeen = true;
 	// Set from STREAMING_STARTING and cleared at STOPPED, covering the window obs_frontend_streaming_active() misses.
 	bool m_mainStreamStarting = false;
 	std::string m_lastOnAirUuid;

@@ -4687,6 +4687,7 @@ void PluginJsHandler::JS_DUALOUTPUT_GET_STATE(const json11::Json &params, std::s
 					      {"stream_state", dual.streamState()},
 					      {"output_mode", slDualOutputModeToString(cfg.outputMode)},
 					      {"eb_available", ebAvailable},
+					      {"collection_clear_failed", dual.collectionClearFailed()},
 				      }))
 					 .dump();
 	});

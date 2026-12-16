@@ -53,6 +53,9 @@ public: // control surface, UI thread only
 	// False in a stub build, before initialize(), and while the canvas is detached (scene collection loading/switching).
 	bool available() const;
 
+	// True while a scene collection change is known not to have completed, so OBS kept saving disabled.
+	bool collectionClearFailed() const;
+
 	// Borrowed, null when unavailable. Enough on its own to resolve scenes in the canvas's namespace.
 	struct obs_canvas *canvas() const;
 
