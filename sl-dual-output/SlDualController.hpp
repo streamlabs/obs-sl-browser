@@ -26,6 +26,13 @@ class SlDualTransitionsDock;
 class QDockWidget;
 enum class SlDualStreamState;
 
+struct SlDualMainSceneLinkInfo
+{
+	std::string mainName;
+	std::string mainUuid;
+	std::string verticalName;
+};
+
 class SlDualController
 {
 public: // lifecycle (called by the facade)
@@ -70,11 +77,18 @@ public: // actions, UI thread (dock / editor / settings dialog)
 	bool sceneCreate(const std::string &name);
 	void sceneRemoveActive();
 	bool sceneRemove(const std::string &name);
-	bool sceneRenameActive(const std::string &name);
+	bool sceneRename(const std::string &oldName, const std::string &newName);
+
+	// A vertical scene picked in the scenes dock: activates it, then moves main to its first linked scene.
+	// API and link-follow switches use sceneSetActive and never move main.
+	void sceneSelectByUser(const std::string &name);
 
 	// An empty vertical name removes the link. Linking the scene on program follows it at once; unlinking never switches.
 	SlDualSceneLinkResult setSceneLink(const std::string &mainName, const std::string &verticalName);
 	std::vector<SlDualResolvedSceneLink> resolvedSceneLinks() const;
+
+	// Every live main scene in the main Scenes dock order, with the vertical scene it is linked to (empty if none). UI thread.
+	std::vector<SlDualMainSceneLinkInfo> mainSceneLinkInfo() const;
 
 	// Gates the docks and streaming; the canvas stays registered so its scenes persist.
 	// False when a disable is refused because an enhanced-broadcasting main stream is carrying the canvas.
@@ -138,6 +152,10 @@ private: // scene links
 
 	// Switches the vertical canvas to the scene linked to the main scene, if there is one and it is not already active.
 	void followSceneLink(const std::string &mainUuid, const char *trigger);
+
+	// Main preview in studio mode, program otherwise: the first main scene linked to the vertical scene, unless the
+	// scene that would change is already linked to it.
+	void switchMainToLinkedScene(const std::string &verticalName);
 	std::string linkedVerticalName(const std::string &mainUuid) const;
 	void pruneSceneLinks();
 
