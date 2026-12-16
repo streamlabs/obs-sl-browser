@@ -625,8 +625,9 @@ public:
 			// .(@function(arg1))
 			//		Example arg1 = { "available": bool, "enabled": bool, "canvas": { "width": 1080, "height": 1920 },
 			//			"active_scene": ".", "scenes": [ "." ], "scene_links": [ ... as dualoutput_getSceneLinks ], "stream_state": "idle|starting|live|reconnecting|stopping",
-			//			"output_mode": "rtmp|enhanced_broadcasting", "eb_available": bool }
+			//			"output_mode": "rtmp|enhanced_broadcasting", "eb_available": bool, "collection_clear_failed": bool }
 			//	'available' is false until the canvas is attached; everything else is still readable before then.
+			//	'collection_clear_failed' is a state, not an event: true while a scene collection change is known not to have completed and OBS kept saving disabled. The frontend should show a restart-OBS message while it is true and hide it when it is false.
 			//	'eb_available' reports whether the main stream is using OBS multitrack, without which
 			//		"enhanced_broadcasting" mode has nothing to attach to.
 			{"dualoutput_getState", JS_DUALOUTPUT_GET_STATE},

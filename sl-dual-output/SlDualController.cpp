@@ -38,6 +38,9 @@ static const char *kDockIds[] = {kPreviewDockId, kScenesDockId, kSourcesDockId, 
 static const char *kRestoreSection = "SlDualOutput";
 static const char *kRestoreKey = "DocksToRestore";
 
+// Never zero: ClearSceneData pumps posted events itself, which would run a 0 ms timer before the load finishes.
+static constexpr int kCollectionCheckDelayMs = 500;
+
 static QDockWidget *dockFrame(const char *id)
 {
 	auto *main = static_cast<QMainWindow *>(obs_frontend_get_main_window());
@@ -1101,6 +1104,10 @@ void SlDualController::onFrontendEvent(enum obs_frontend_event event)
 		onCollectionChanging();
 		break;
 	}
+	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CLEANUP: {
+		onCollectionCleanup();
+		break;
+	}
 	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED: {
 		onCollectionChanged();
 		break;
@@ -1169,8 +1176,67 @@ void SlDualController::onCollectionChanging()
 	refreshSceneUi();
 }
 
+// When a scene outlives the clear, OBS keeps saving disabled and drops every later frontend event, CHANGED included,
+// so the absence of CHANGED is the only sign of it.
+void SlDualController::onCollectionCleanup()
+{
+	if (m_exitCleanupDone)
+		return;
+
+	m_collectionChangePending = true;
+	m_loadCallbackSeen = false;
+	scheduleCollectionChangeCheck(++m_collectionChangeSerial);
+}
+
+void SlDualController::scheduleCollectionChangeCheck(unsigned serial)
+{
+	QTimer::singleShot(kCollectionCheckDelayMs, qApp, [serial]() {
+		if (SlDualController *controller = SlDualOutput::instance().m_controller.get())
+			controller->checkCollectionChange(serial);
+	});
+}
+
+void SlDualController::checkCollectionChange(unsigned serial)
+{
+	if (!m_collectionChangePending || serial != m_collectionChangeSerial)
+		return;
+
+	// A nested loop (a dialog during the load) means the load may still be running.
+	if (QThread::currentThread()->loopLevel() > 1)
+	{
+		scheduleCollectionChangeCheck(serial);
+		return;
+	}
+
+	// Back in the top-level loop the load has returned, and it sends CHANGED before it does.
+	m_collectionChangePending = false;
+	collectionClearFailed = true;
+	blog(LOG_ERROR, SL_DUAL_LOG_PREFIX "scene collection change did not complete (OBS kept saving disabled, likely orphaned sources); restart OBS");
+}
+
 void SlDualController::onCollectionChanged()
 {
+	m_collectionChangePending = false;
+
+	if (collectionClearFailed)
+	{
+		collectionClearFailed = false;
+		blog(LOG_INFO, SL_DUAL_LOG_PREFIX "scene collection change completed after all");
+	}
+
+	// OBS never calls the load callback for a collection with no file, so `config` still holds the previous
+	// collection's settings. Only `enabled` follows the user across collections.
+	if (!m_loadCallbackSeen)
+	{
+		const bool enabled = config.enabled;
+
+		resetConfigToDefaults();
+		config.enabled = enabled;
+
+		if (transitions)
+			transitions->rebuild(config);
+	}
+
 	// The save callback has already applied this collection's settings to `config` during load, defaults
 	// included, so `enabled` can differ from the collection we came from and the docks have to follow it.
 	syncDocksToEnabled();
@@ -1190,6 +1256,7 @@ void SlDualController::onExit()
 	if (m_exitCleanupDone)
 		return;
 	m_exitCleanupDone = true;
+	m_collectionChangePending = false;
 
 	unhookMainChannel();
 
@@ -1242,6 +1309,8 @@ void SlDualController::onSaveLoad(obs_data_t *saveData, bool saving)
 	}
 	else
 	{
+		m_loadCallbackSeen = true;
+
 		obs_data_t *data = obs_data_get_obj(saveData, kSaveKey);
 
 		if (data)

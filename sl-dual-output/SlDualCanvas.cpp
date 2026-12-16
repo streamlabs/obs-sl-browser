@@ -202,8 +202,13 @@ void SlDualCanvas::detach()
 {
 	swapActiveScene(nullptr);
 
+	if (m_canvas)
+		obs_canvas_set_channel(m_canvas, 0, nullptr);
+
 	if (m_transition)
 	{
+		// The transition outlives the canvas in SlDualTransitions; its A/B refs would keep the scenes alive.
+		obs_transition_clear(m_transition);
 		obs_source_release(m_transition);
 		m_transition = nullptr;
 	}
@@ -211,7 +216,6 @@ void SlDualCanvas::detach()
 	if (!m_canvas)
 		return;
 
-	obs_canvas_set_channel(m_canvas, 0, nullptr);
 	obs_canvas_release(m_canvas);
 	m_canvas = nullptr;
 }
@@ -411,7 +415,13 @@ void SlDualCanvas::setTransition(obs_source_t *transition)
 		setChannelToActive();
 
 	if (old)
+	{
+		// swap_end already cleared it on the handover path
+		if (!(m_transition && m_canvas))
+			obs_transition_clear(old);
+
 		obs_source_release(old);
+	}
 }
 
 void SlDualCanvas::deselectAllInActive()
