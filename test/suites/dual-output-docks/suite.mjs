@@ -55,9 +55,24 @@ export default {
 			return Array.isArray(docks) ? docks : [];
 		};
 
+		// dock_queryAll subtracts the main window's screen position from every dock, so a restart that
+		// moves or resizes the window would look like every dock moved. Undone here: a floating dock is
+		// kept on screen coordinates, a docked one as its gap to the nearer edge of the window.
 		const snapshot = async () => {
+			const win = await call("qt_getMainWindowGeometry");
 			const out = {};
-			for (const d of await listed()) out[d.name] = { visible: d.visible, floating: d.floating, x: d.x, y: d.y, width: d.width, height: d.height };
+			for (const d of await listed()) {
+				let x = d.x + win.x;
+				let y = d.y + win.y;
+				let edgeX = "", edgeY = "";
+				if (!d.floating) {
+					edgeX = x > win.width / 2 ? "right" : "left";
+					edgeY = y > win.height / 2 ? "bottom" : "top";
+					if (edgeX === "right") x = win.width - x - d.width;
+					if (edgeY === "bottom") y = win.height - y - d.height;
+				}
+				out[d.name] = { visible: d.visible, floating: d.floating, edgeX, edgeY, x, y, width: d.width, height: d.height };
+			}
 			return out;
 		};
 
@@ -68,6 +83,7 @@ export default {
 				const b = got[id];
 				if (!a || !b) { bad.push(`${id}: ${a ? "missing now" : "missing before"}`); continue; }
 				if (a.visible !== b.visible || a.floating !== b.floating) bad.push(`${id}: visible/floating ${a.visible}/${a.floating} -> ${b.visible}/${b.floating}`);
+				else if (a.visible && (a.edgeX !== b.edgeX || (vertical && a.edgeY !== b.edgeY))) bad.push(`${id}: docked ${a.edgeX}/${a.edgeY} -> ${b.edgeX}/${b.edgeY}`);
 				else if (a.visible && !(vertical ? ["x", "y", "width", "height"] : ["x", "width"]).every((k) => near(a[k], b[k]))) bad.push(`${id}: ${a.x},${a.y} ${a.width}x${a.height} -> ${b.x},${b.y} ${b.width}x${b.height}`);
 			}
 			return bad;
