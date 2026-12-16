@@ -195,9 +195,8 @@ void SlDualScenesDock::refresh()
 
 void SlDualScenesDock::refreshLinkIndicators()
 {
-	// setIcon emits itemChanged, which would read as a rename.
-	const bool wasUpdating = m_updating;
-	m_updating = true;
+	// dataChanged would reload an open rename editor from the stored text and drop the typed name.
+	QSignalBlocker blocker(m_list->model());
 
 	std::vector<std::string> linked;
 
@@ -218,7 +217,7 @@ void SlDualScenesDock::refreshLinkIndicators()
 		item->setIcon(isLinked ? linkedIcon : unlinkedIcon);
 	}
 
-	m_updating = wasUpdating;
+	m_list->viewport()->update();
 }
 
 void SlDualScenesDock::changeEvent(QEvent *event)
