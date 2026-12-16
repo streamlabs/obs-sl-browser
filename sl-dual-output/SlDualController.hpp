@@ -23,6 +23,7 @@ class SlDualDock;
 class SlDualScenesDock;
 class SlDualSourcesDock;
 class SlDualTransitionsDock;
+class QDockWidget;
 enum class SlDualStreamState;
 
 class SlDualController
@@ -165,6 +166,15 @@ private: // docks
 	void createDocks();
 	void removeDocks();
 
+	// Disabled docks stay alive but hidden, so OBS keeps their place in the layout; the open ones are remembered in the user config.
+	void hideDocks();
+	void showDocks();
+	void syncDocksToEnabled();
+	void rememberAndHideOpenDocks();
+	void restoreRememberedDocks();
+	void setDockMenuEntriesVisible(bool visible);
+	void setUpDockFrame(QDockWidget *frame, const char *id);
+
 	// Refreshes the scenes dock and rebinds the sources dock after any scene set/canvas change.
 	void refreshSceneUi();
 	void refreshTransitionUi();
@@ -181,6 +191,9 @@ private: // docks
 private:
 	bool m_callbacksRegistered = false;
 	bool m_exitCleanupDone = false;
+	bool m_docksHidden = false;
+	// DockState is applied only after the frontend has finished loading; until then docks are only flagged.
+	bool m_frontendLoaded = false;
 	bool m_restartOutputAfterCollectionChange = false;
 	// Set from STREAMING_STARTING and cleared at STOPPED, covering the window obs_frontend_streaming_active() misses.
 	bool m_mainStreamStarting = false;
