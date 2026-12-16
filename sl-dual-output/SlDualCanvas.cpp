@@ -578,9 +578,9 @@ bool SlDualCanvas::removeScene(const std::string &name)
 	return true;
 }
 
-bool SlDualCanvas::renameActiveScene(const std::string &newName)
+bool SlDualCanvas::renameScene(const std::string &oldName, const std::string &newName)
 {
-	if (!m_canvas || !m_activeScene || newName.empty())
+	if (!m_canvas || oldName.empty() || newName.empty())
 		return false;
 
 	if (obs_scene_t *existing = findSceneByName(newName))
@@ -589,7 +589,13 @@ bool SlDualCanvas::renameActiveScene(const std::string &newName)
 		return false;
 	}
 
-	obs_source_set_name(obs_scene_get_source(m_activeScene), newName.c_str());
+	obs_scene_t *scene = findSceneByName(oldName);
+
+	if (!scene)
+		return false;
+
+	obs_source_set_name(obs_scene_get_source(scene), newName.c_str());
+	obs_scene_release(scene);
 	return true;
 }
 

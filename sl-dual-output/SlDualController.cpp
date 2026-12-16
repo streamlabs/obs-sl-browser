@@ -614,15 +614,14 @@ bool SlDualController::sceneRemove(const std::string &name)
 	return true;
 }
 
-bool SlDualController::sceneRenameActive(const std::string &name)
+bool SlDualController::sceneRename(const std::string &oldName, const std::string &newName)
 {
-	std::string oldName = canvas ? canvas->activeSceneName() : std::string();
-	bool ok = canvas && canvas->renameActiveScene(name);
+	bool ok = canvas && canvas->renameScene(oldName, newName);
 
 	if (ok)
 	{
 		config.activeScene = canvas->activeSceneName();
-		std::replace(config.sceneOrder.begin(), config.sceneOrder.end(), oldName, name);
+		std::replace(config.sceneOrder.begin(), config.sceneOrder.end(), oldName, newName);
 		obs_frontend_save();
 	}
 
@@ -816,6 +815,108 @@ void SlDualController::followSceneLink(const std::string &mainUuid, const char *
 	sceneSetActive(name);
 }
 
+std::vector<SlDualMainSceneLinkInfo> SlDualController::mainSceneLinkInfo() const
+{
+	std::vector<SlDualMainSceneLinkInfo> infos;
+
+	if (!canvas || !canvas->valid())
+		return infos;
+
+	struct obs_frontend_source_list scenes = {};
+	obs_frontend_get_scenes(&scenes);
+
+	for (size_t i = 0; i < scenes.sources.num; i++)
+	{
+		obs_source_t *scene = scenes.sources.array[i];
+
+		if (!isLiveMainScene(scene))
+			continue;
+
+		const char *name = obs_source_get_name(scene);
+		const char *uuid = obs_source_get_uuid(scene);
+
+		if (!name || !uuid)
+			continue;
+
+		auto link = config.sceneLinks.find(uuid);
+		infos.push_back({name, uuid, link == config.sceneLinks.end() ? std::string() : canvas->sceneNameByUuid(link->second)});
+	}
+
+	obs_frontend_source_list_free(&scenes);
+	return infos;
+}
+
+void SlDualController::sceneSelectByUser(const std::string &name)
+{
+	if (!canvas || !canvas->valid())
+		return;
+
+	const std::string before = canvas->activeSceneName();
+
+	sceneSetActive(name);
+
+	if (before == name || canvas->activeSceneName() != name)
+		return;
+
+	switchMainToLinkedScene(name);
+}
+
+void SlDualController::switchMainToLinkedScene(const std::string &verticalName)
+{
+	const std::string verticalUuid = canvas->sceneUuid(verticalName);
+
+	if (verticalUuid.empty())
+		return;
+
+	const bool studio = obs_frontend_preview_program_mode_active();
+
+	// A T-bar drag moves the transition by hand; main stays where it is, as in onMainTransitionStarted.
+	if (studio && obs_frontend_get_tbar_position() > 0)
+		return;
+
+	std::string changingUuid;
+
+	if (studio)
+	{
+		obs_source_t *preview = obs_frontend_get_current_preview_scene();
+		const char *previewUuid = preview ? obs_source_get_uuid(preview) : nullptr;
+		const char *previewName = preview ? obs_source_get_name(preview) : nullptr;
+
+		changingUuid = resolveMainSceneUuid(previewUuid ? previewUuid : "", previewName ? previewName : "");
+		obs_source_release(preview);
+	}
+	else
+	{
+		changingUuid = currentOnAirUuid();
+	}
+
+	auto changing = config.sceneLinks.find(changingUuid);
+
+	if (changing != config.sceneLinks.end() && changing->second == verticalUuid)
+		return;
+
+	for (const SlDualMainSceneLinkInfo &info : mainSceneLinkInfo())
+	{
+		if (info.verticalName != verticalName)
+			continue;
+
+		obs_source_t *target = obs_get_source_by_uuid(info.mainUuid.c_str());
+
+		if (!target)
+			return;
+
+		blog(LOG_INFO, SL_DUAL_LOG_PREFIX "vertical selection: switching main %s to '%s'", studio ? "preview" : "program", info.mainName.c_str());
+
+		if (studio)
+			obs_frontend_set_current_preview_scene(target);
+		else
+			obs_frontend_set_current_scene(target);
+
+		obs_source_release(target);
+		return;
+	}
+}
+
 void SlDualController::pruneSceneLinks()
 {
 	size_t pruned = 0;
@@ -854,6 +955,10 @@ SlDualSceneLinkResult SlDualController::setSceneLink(const std::string &mainName
 	{
 		config.sceneLinks.erase(mainUuid);
 		obs_frontend_save();
+
+		if (scenesDock)
+			scenesDock->refreshLinkIndicators();
+
 		return SlDualSceneLinkResult::Ok;
 	}
 
@@ -864,6 +969,9 @@ SlDualSceneLinkResult SlDualController::setSceneLink(const std::string &mainName
 
 	config.sceneLinks[mainUuid] = verticalUuid;
 	obs_frontend_save();
+
+	if (scenesDock)
+		scenesDock->refreshLinkIndicators();
 
 	if (mainUuid == currentOnAirUuid())
 	{
@@ -1098,6 +1206,11 @@ void SlDualController::onFrontendEvent(enum obs_frontend_event event)
 					controller->onProgramSceneChanged();
 			},
 			Qt::QueuedConnection);
+		break;
+	}
+	case OBS_FRONTEND_EVENT_SCENE_LIST_CHANGED: {
+		if (scenesDock)
+			scenesDock->refreshLinkIndicators();
 		break;
 	}
 	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGING: {
