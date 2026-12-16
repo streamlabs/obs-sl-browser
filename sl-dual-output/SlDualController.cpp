@@ -419,8 +419,11 @@ bool SlDualController::setEnabled(bool enabled)
 
 	if (!enabled)
 	{
-		if (output)
+		if (output && output->state() != SlDualStreamState::Idle)
+		{
 			output->hardStop();
+			onOutputState(SlDualStreamState::Idle, "Dual output disabled");
+		}
 
 		hideDocks();
 	}
