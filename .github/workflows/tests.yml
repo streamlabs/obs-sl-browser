@@ -177,6 +177,9 @@ jobs:
 
       - name: Run the suites
         timeout-minutes: 30
+        env:
+          # The runner's profile is disposable, so the root-deletion probe can run here.
+          SLB_TEST_ALLOW_ROOT_DELETE: "1"
         run: >
           node obs-sl-browser/test/run.mjs
           --obs "$pwd\obs-studio\build_x64\rundir\RelWithDebInfo\bin\64bit\obs64.exe"
