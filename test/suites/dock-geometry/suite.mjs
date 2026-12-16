@@ -23,6 +23,7 @@ const near = (w, want) => Math.abs(w - want) <= TOLERANCE;
 
 export default {
 	name: "dock-geometry",
+	showObs: true,
 	description: "dock resize takes effect, and the width survives a restart",
 	timeoutMs: 300000,
 

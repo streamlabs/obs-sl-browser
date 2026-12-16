@@ -206,7 +206,7 @@ async function runSuite(name) {
 				force: has("--force"),
 			}));
 			obs = await launchObs({
-				exe, pageUrl, collection: collectionName, port: PORT, say, pidFile: PID_FILE,
+				exe, pageUrl, collection: collectionName, port: PORT, say, pidFile: PID_FILE, showObs: !!suite.showObs,
 				onSpawn: (handle) => { current = handle; },
 			});
 			// OBS resolves %APPDATA% through the shell, so check it really took the scratch one before
@@ -238,7 +238,7 @@ async function runSuite(name) {
 				for (let i = 0; i < 40 && (await devtoolsUp(PORT)); i++) await sleep(250);
 				if (tornDown) throw new Error("the suite was torn down before OBS could restart");
 				obs = await launchObs({
-					exe, pageUrl, collection: collectionName, port: PORT, say, pidFile: PID_FILE,
+					exe, pageUrl, collection: collectionName, port: PORT, say, pidFile: PID_FILE, showObs: !!suite.showObs,
 					onSpawn: (handle) => { current = handle; },
 				});
 				if (tornDown) {
