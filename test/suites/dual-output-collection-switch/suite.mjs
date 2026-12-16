@@ -9,8 +9,8 @@
  * Judged by state: the canvas has to come back within 15 s with collection_clear_failed false.
  * The OBS log is also checked for "Not all sources were cleared".
  *
- * Safety: scenes are created with a __slt_cs_ prefix, in collections that are the harness's
- * throwaway ones; the collection the run started in is selected again at the end.
+ * Safety: all setup happens in scratch collections (__slt_cs_*); the collection the run started in
+ * is selected again at the end, with only its dual-output enabled flag restored if it was changed.
  */
 
 import { readFileSync } from "node:fs";
@@ -21,6 +21,9 @@ import { latestLog } from "../../harness/profile.mjs";
 import { results, until } from "../../harness/suite.mjs";
 
 const SETTLE_MS = 1500;
+
+// scratch names are unique per run: a collection that already has a file is not new, and detached sources outlive their collection
+const RUN = Date.now().toString(36);
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -43,7 +46,7 @@ export default {
 		}
 
 		const original = (await cdp.call("obs_get_current_scene_collection")).name;
-		// restored at the end, so a --no-launch run leaves that collection as it was
+		// compared after switching back, to show the original was left alone
 		const originalState = await state();
 
 		// Two color inputs in a vertical scene, which becomes the canvas's active scene
@@ -67,69 +70,82 @@ export default {
 			if ((await state()).collection_clear_failed !== false) return `collection_clear_failed is ${JSON.stringify((await state()).collection_clear_failed)}`;
 		};
 
-		await r.step("dual output is on", async () => {
-			if ((await state()).enabled !== true) await cdp.call("dualoutput_setEnabled", true);
-			if ((await state()).enabled !== true) return "could not enable dual output";
-		});
+		const originalEnabled = (await state()).enabled;
 
-		await r.step("a collection switch away from a populated active vertical scene completes", async () => {
-			const why = await populate("__slt_cs_live", "__slt_cs_a");
-			if (why) return why;
-
-			await cdp.call("obs_set_current_scene", "__slt_cs_live", "vertical");
-			await sleep(SETTLE_MS);
-
-			await cdp.call("dualoutput_setCanvasSize", 720, 1280);
-			await cdp.call("dualoutput_setOutputMode", "enhanced_broadcasting");
-
-			const before = await state();
-			if (before.canvas.width !== 720 || before.output_mode !== "enhanced_broadcasting") return `could not move the settings off their defaults: ${JSON.stringify(before).slice(0, 200)}`;
-
-			const failed = await switched("__slt_cs_a");
-			if (failed) return failed;
-
-			// a collection with no file inherits nothing but `enabled`
-			const after = await state();
-			if (after.canvas.width !== 1080 || after.canvas.height !== 1920) return `the canvas size was inherited: ${JSON.stringify(after.canvas)}`;
-			if (after.output_mode !== "rtmp") return `the output mode was inherited: ${after.output_mode}`;
-			if (after.enabled !== true) return "enabled did not carry over";
-		});
-
-		await r.step("a collection switch in the middle of a fade between vertical scenes completes", async () => {
-			const why = await populate("__slt_cs_live", "__slt_cs_b");
-			if (why) return why;
-
-			await cdp.call("obs_create_scene", "__slt_cs_empty", "vertical");
-			await cdp.call("obs_set_current_scene", "__slt_cs_live", "vertical");
-			await sleep(SETTLE_MS);
-
-			// not waited on: the switch has to land while the transition still holds both scenes
-			await cdp.call("obs_set_current_scene", "__slt_cs_empty", "vertical");
-
-			return switched("__slt_cs_b");
-		});
-
-		// OBS closes itself with a SourceLeak message when a source outlives the clear
-		const log = latestLog(join(rundirOf(obs.exe), "config", "obs-studio", "logs"));
-
-		if (log) r.check("the OBS log has no 'Not all sources were cleared'", !/Not all sources were cleared/.test(readFileSync(log, "utf8")), "a source outlived the collection clear");
-		else r.skip("the OBS log has no 'Not all sources were cleared'", "no log file found");
-
-		// a failed switch leaves the session unusable, so there is nothing to select back
-		if ((await state())?.available === true && original)
+		try
 		{
-			await cdp.call("obs_set_current_scene_collection", original);
+			await r.step("dual output is on", async () => {
+				if ((await state()).enabled !== true) await cdp.call("dualoutput_setEnabled", true);
+				if ((await state()).enabled !== true) return "could not enable dual output";
+			});
 
-			if (await attached())
+			// the destructive setup happens in a scratch collection, so the original keeps its scenes
+			await r.step("a collection switch away from the original collection completes", () => switched(`__slt_cs_setup_${RUN}`));
+
+			await r.step("a collection switch away from a populated active vertical scene completes", async () => {
+				const why = await populate("__slt_cs_live", `__slt_cs_a_${RUN}_`);
+				if (why) return why;
+
+				await cdp.call("obs_set_current_scene", "__slt_cs_live", "vertical");
+				await sleep(SETTLE_MS);
+
+				await cdp.call("dualoutput_setCanvasSize", 720, 1280);
+				await cdp.call("dualoutput_setOutputMode", "enhanced_broadcasting");
+
+				const before = await state();
+				if (before.canvas.width !== 720 || before.output_mode !== "enhanced_broadcasting") return `could not move the settings off their defaults: ${JSON.stringify(before).slice(0, 200)}`;
+
+				const failed = await switched(`__slt_cs_a_${RUN}`);
+				if (failed) return failed;
+
+				// a collection with no file inherits nothing but `enabled`
+				const after = await state();
+				if (after.canvas.width !== 1080 || after.canvas.height !== 1920) return `the canvas size was inherited: ${JSON.stringify(after.canvas)}`;
+				if (after.output_mode !== "rtmp") return `the output mode was inherited: ${after.output_mode}`;
+				if (after.enabled !== true) return "enabled did not carry over";
+			});
+
+			await r.step("a collection switch in the middle of a fade between vertical scenes completes", async () => {
+				const why = await populate("__slt_cs_live", `__slt_cs_b_${RUN}_`);
+				if (why) return why;
+
+				await cdp.call("obs_create_scene", "__slt_cs_empty", "vertical");
+				await cdp.call("obs_set_current_scene", "__slt_cs_live", "vertical");
+				await sleep(SETTLE_MS);
+
+				// not waited on: the switch has to land while the transition still holds both scenes
+				await cdp.call("obs_set_current_scene", "__slt_cs_empty", "vertical");
+
+				return switched(`__slt_cs_b_${RUN}`);
+			});
+		}
+		finally
+		{
+			// a failed switch leaves the session unusable, so there is nothing to select back
+			if ((await state())?.available === true && original)
 			{
-				await cdp.call("dualoutput_setCanvasSize", originalState.canvas.width, originalState.canvas.height);
-				await cdp.call("dualoutput_setOutputMode", originalState.output_mode);
+				await cdp.call("obs_set_current_scene_collection", original);
 
-				const restored = await state();
-				r.check("the original collection's canvas size and output mode are restored",
-					restored.canvas.width === originalState.canvas.width && restored.canvas.height === originalState.canvas.height && restored.output_mode === originalState.output_mode,
-					JSON.stringify({ canvas: restored.canvas, output_mode: restored.output_mode }));
+				if (await attached())
+				{
+					if ((await state()).enabled !== originalEnabled) await cdp.call("dualoutput_setEnabled", originalEnabled);
+
+					const restored = await state();
+					r.check("the original collection's canvas size, output mode and enabled state are untouched",
+						restored.canvas.width === originalState.canvas.width && restored.canvas.height === originalState.canvas.height && restored.output_mode === originalState.output_mode && restored.enabled === originalEnabled,
+						JSON.stringify({ canvas: restored.canvas, output_mode: restored.output_mode, enabled: restored.enabled }));
+				}
 			}
+		}
+
+		// OBS closes itself with a SourceLeak message when a source outlived the clear
+		if (!obs) r.skip("the OBS log has no 'Not all sources were cleared'", "needs a launched OBS");
+		else
+		{
+			const log = latestLog(join(rundirOf(obs.exe), "config", "obs-studio", "logs"));
+
+			if (log) r.check("the OBS log has no 'Not all sources were cleared'", !/Not all sources were cleared/.test(readFileSync(log, "utf8")), "a source outlived the collection clear");
+			else r.skip("the OBS log has no 'Not all sources were cleared'", "no log file found");
 		}
 
 		return r.list;
