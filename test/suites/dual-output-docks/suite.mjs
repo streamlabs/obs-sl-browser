@@ -66,10 +66,12 @@ export default {
 				let y = d.y + win.y;
 				let edgeX = "", edgeY = "";
 				if (!d.floating) {
-					edgeX = x > win.width / 2 ? "right" : "left";
-					edgeY = y > win.height / 2 ? "bottom" : "top";
-					if (edgeX === "right") x = win.width - x - d.width;
-					if (edgeY === "bottom") y = win.height - y - d.height;
+					const gapRight = win.width - x - d.width;
+					const gapBottom = win.height - y - d.height;
+					edgeX = gapRight < x ? "right" : "left";
+					edgeY = gapBottom < y ? "bottom" : "top";
+					if (edgeX === "right") x = gapRight;
+					if (edgeY === "bottom") y = gapBottom;
 				}
 				out[d.name] = { visible: d.visible, floating: d.floating, edgeX, edgeY, x, y, width: d.width, height: d.height };
 			}
