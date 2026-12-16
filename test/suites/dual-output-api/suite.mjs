@@ -33,6 +33,9 @@
 
 import { join } from "node:path";
 import { results, until } from "../../harness/suite.mjs";
+import { sleep } from "../../harness/obs.mjs";
+
+const SETTLE_MS = 800;
 
 export default {
 	name: "dual-output-api",
@@ -67,6 +70,64 @@ export default {
 			return r.list;
 		}
 
-		return summary.results;
+		await r.step("scene links are saved per collection, and the program scene's link wins when the canvas attaches", async () => {
+			const original = (await cdp.call("obs_get_current_scene_collection")).name;
+			const program = (await cdp.call("obs_get_current_scene")).name;
+
+			if (!original || !program) return "no current scene collection or program scene";
+
+			const attached = () => until(async () => (await cdp.call("dualoutput_getState"))?.available === true, { timeoutMs: 15000, everyMs: 100 });
+			const linksOf = async () => (await cdp.call("dualoutput_getSceneLinks")).links;
+
+			// restored in finally, so a --no-launch run keeps the collection's own link
+			const originalLink = (await linksOf())?.find((l) => l.main_scene === program)?.vertical_scene ?? "";
+
+			await cdp.call("obs_create_scene", "__slt_pl1", "vertical");
+			await cdp.call("obs_create_scene", "__slt_pl2", "vertical");
+
+			try
+			{
+				const set = await cdp.call("dualoutput_setSceneLink", program, "__slt_pl1");
+
+				if (set.error) return `setSceneLink: ${set.error}`;
+
+				// off the link, so the load below has something to override
+				await cdp.call("obs_set_current_scene", "__slt_pl2", "vertical");
+
+				await cdp.call("obs_add_scene_collection", "__slt_dual_links_other");
+				await sleep(SETTLE_MS);
+
+				if (!(await attached())) return "the canvas did not attach in the other collection";
+				if ((await linksOf())?.length !== 0) return `the other collection has links: ${JSON.stringify(await linksOf())}`;
+
+				await cdp.call("obs_set_current_scene_collection", original);
+				await sleep(SETTLE_MS);
+
+				if (!(await attached())) return "the canvas did not attach after returning";
+
+				const back = (await linksOf())?.find((l) => l.main_scene === program);
+
+				if (back?.vertical_scene !== "__slt_pl1") return `the link did not survive the round trip: ${JSON.stringify(await linksOf())}`;
+
+				const active = (await cdp.call("dualoutput_getState")).active_scene;
+
+				if (active !== "__slt_pl1") return `the saved scene won over the link: active is '${active}'`;
+			}
+			finally
+			{
+				if ((await cdp.call("obs_get_current_scene_collection")).name !== original)
+				{
+					await cdp.call("obs_set_current_scene_collection", original);
+					await sleep(SETTLE_MS);
+					await attached();
+				}
+
+				await cdp.call("dualoutput_removeScene", "__slt_pl1");
+				await cdp.call("dualoutput_removeScene", "__slt_pl2");
+				await cdp.call("dualoutput_setSceneLink", program, originalLink);
+			}
+		});
+
+		return [...summary.results, ...r.list];
 	},
 };

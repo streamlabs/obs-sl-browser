@@ -13,6 +13,9 @@ struct BrowserSource;
 struct BrowserElements;
 
 class BrowserClient : public CefClient, public CefDisplayHandler, public CefLifeSpanHandler, public CefRequestHandler, public CefResourceRequestHandler, public CefContextMenuHandler, public CefRenderHandler, public CefAudioHandler, public CefLoadHandler
+#if SL_HAS_LOOPBACK_PERMISSION
+	, public CefPermissionHandler
+#endif
 {
 
 public:
@@ -31,6 +34,9 @@ public:
 	CefRefPtr<CefDisplayHandler> GetDisplayHandler() override;
 	CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override;
 	CefRefPtr<CefRequestHandler> GetRequestHandler() override;
+#if SL_HAS_LOOPBACK_PERMISSION
+	CefRefPtr<CefPermissionHandler> GetPermissionHandler() override;
+#endif
 
 	CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override;
 	CefRefPtr<CefAudioHandler> GetAudioHandler() override;
@@ -50,6 +56,11 @@ public:
 	void OnBeforeClose(CefRefPtr<CefBrowser> browser) override;
 	bool OnTooltip(CefRefPtr<CefBrowser> browser, CefString &text) override;
 	bool OnProcessMessageReceived(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, CefProcessId source_process, CefRefPtr<CefProcessMessage> message) override;
+
+#if SL_HAS_LOOPBACK_PERMISSION
+	/* CefPermissionHandler */
+	bool OnShowPermissionPrompt(CefRefPtr<CefBrowser> browser, uint64_t prompt_id, const CefString &requesting_origin, uint32_t requested_permissions, CefRefPtr<CefPermissionPromptCallback> callback) override;
+#endif
 
 	/* CefRequestHandler */
 	void OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser, TerminationStatus status, int error_code, const CefString &error_string) override;
