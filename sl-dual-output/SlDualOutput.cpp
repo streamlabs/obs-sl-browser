@@ -35,6 +35,10 @@ bool SlDualOutput::available() const
 {
 	return false;
 }
+bool SlDualOutput::collectionClearFailed() const
+{
+	return false;
+}
 struct obs_canvas *SlDualOutput::canvas() const
 {
 	return nullptr;
@@ -176,6 +180,11 @@ void SlDualOutput::notifyAvailability(bool available, const std::string &error)
 bool SlDualOutput::available() const
 {
 	return m_controller && m_controller->canvas && m_controller->canvas->valid();
+}
+
+bool SlDualOutput::collectionClearFailed() const
+{
+	return m_controller && m_controller->collectionClearFailed;
 }
 
 struct obs_canvas *SlDualOutput::canvas() const

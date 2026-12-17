@@ -26,6 +26,13 @@ class SlDualTransitionsDock;
 class QDockWidget;
 enum class SlDualStreamState;
 
+struct SlDualMainSceneLinkInfo
+{
+	std::string mainName;
+	std::string mainUuid;
+	std::string verticalName;
+};
+
 class SlDualController
 {
 public: // lifecycle (called by the facade)
@@ -70,11 +77,18 @@ public: // actions, UI thread (dock / editor / settings dialog)
 	bool sceneCreate(const std::string &name);
 	void sceneRemoveActive();
 	bool sceneRemove(const std::string &name);
-	bool sceneRenameActive(const std::string &name);
+	bool sceneRename(const std::string &oldName, const std::string &newName);
+
+	// A vertical scene picked in the scenes dock: activates it, then moves main to its first linked scene.
+	// API and link-follow switches use sceneSetActive and never move main.
+	void sceneSelectByUser(const std::string &name);
 
 	// An empty vertical name removes the link. Linking the scene on program follows it at once; unlinking never switches.
 	SlDualSceneLinkResult setSceneLink(const std::string &mainName, const std::string &verticalName);
 	std::vector<SlDualResolvedSceneLink> resolvedSceneLinks() const;
+
+	// Every live main scene in the main Scenes dock order, with the vertical scene it is linked to (empty if none). UI thread.
+	std::vector<SlDualMainSceneLinkInfo> mainSceneLinkInfo() const;
 
 	// Gates the docks and streaming; the canvas stays registered so its scenes persist.
 	// False when a disable is refused because an enhanced-broadcasting main stream is carrying the canvas.
@@ -94,6 +108,9 @@ public: // state shared with the docks, editor and source list
 	std::unique_ptr<SlDualStreamOutput> output;
 	std::unique_ptr<SlDualTransitions> transitions;
 
+	// True while a scene collection change is known not to have completed; see onCollectionCleanup.
+	bool collectionClearFailed = false;
+
 	// owned by the frontend once added
 	SlDualDock *dock = nullptr;
 	SlDualScenesDock *scenesDock = nullptr;
@@ -107,8 +124,12 @@ public: // frontend events (invoked by the registered callbacks)
 
 private: // event details
 	void onCollectionChanging();
+	void onCollectionCleanup();
 	void onCollectionChanged();
 	void onExit();
+
+	void scheduleCollectionChangeCheck(unsigned serial);
+	void checkCollectionChange(unsigned serial);
 
 	// (Re)creates/adopts the canvas and applies current config to it.
 	// Safe to call repeatedly; used at init, FINISHED_LOADING and collection changes, since the frontend owns canvas lifetime per collection.
@@ -134,6 +155,10 @@ private: // scene links
 
 	// Switches the vertical canvas to the scene linked to the main scene, if there is one and it is not already active.
 	void followSceneLink(const std::string &mainUuid, const char *trigger);
+
+	// Main preview in studio mode, program otherwise: the first main scene linked to the vertical scene, unless the
+	// scene that would change is already linked to it.
+	void switchMainToLinkedScene(const std::string &verticalName);
 	std::string linkedVerticalName(const std::string &mainUuid) const;
 	void pruneSceneLinks();
 
@@ -198,6 +223,10 @@ private:
 	// DockState is applied only after the frontend has finished loading; until then docks are only flagged.
 	bool m_frontendLoaded = false;
 	bool m_restartOutputAfterCollectionChange = false;
+	bool m_collectionChangePending = false;
+	unsigned m_collectionChangeSerial = 0;
+	// Cleared at CLEANUP, set by the load callback; still clear at CHANGED means the collection had no file.
+	bool m_loadCallbackSeen = true;
 	// Set from STREAMING_STARTING and cleared at STOPPED, covering the window obs_frontend_streaming_active() misses.
 	bool m_mainStreamStarting = false;
 	bool m_publishedAvailable = false;

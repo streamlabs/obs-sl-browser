@@ -38,6 +38,9 @@ static const char *kDockIds[] = {kPreviewDockId, kScenesDockId, kSourcesDockId, 
 static const char *kRestoreSection = "SlDualOutput";
 static const char *kRestoreKey = "DocksToRestore";
 
+// Never zero: ClearSceneData pumps posted events itself, which would run a 0 ms timer before the load finishes.
+static constexpr int kCollectionCheckDelayMs = 500;
+
 static QDockWidget *dockFrame(const char *id)
 {
 	auto *main = static_cast<QMainWindow *>(obs_frontend_get_main_window());
@@ -625,15 +628,14 @@ bool SlDualController::sceneRemove(const std::string &name)
 	return true;
 }
 
-bool SlDualController::sceneRenameActive(const std::string &name)
+bool SlDualController::sceneRename(const std::string &oldName, const std::string &newName)
 {
-	std::string oldName = canvas ? canvas->activeSceneName() : std::string();
-	bool ok = canvas && canvas->renameActiveScene(name);
+	bool ok = canvas && canvas->renameScene(oldName, newName);
 
 	if (ok)
 	{
 		config.activeScene = canvas->activeSceneName();
-		std::replace(config.sceneOrder.begin(), config.sceneOrder.end(), oldName, name);
+		std::replace(config.sceneOrder.begin(), config.sceneOrder.end(), oldName, newName);
 		obs_frontend_save();
 	}
 
@@ -827,6 +829,108 @@ void SlDualController::followSceneLink(const std::string &mainUuid, const char *
 	sceneSetActive(name);
 }
 
+std::vector<SlDualMainSceneLinkInfo> SlDualController::mainSceneLinkInfo() const
+{
+	std::vector<SlDualMainSceneLinkInfo> infos;
+
+	if (!canvas || !canvas->valid())
+		return infos;
+
+	struct obs_frontend_source_list scenes = {};
+	obs_frontend_get_scenes(&scenes);
+
+	for (size_t i = 0; i < scenes.sources.num; i++)
+	{
+		obs_source_t *scene = scenes.sources.array[i];
+
+		if (!isLiveMainScene(scene))
+			continue;
+
+		const char *name = obs_source_get_name(scene);
+		const char *uuid = obs_source_get_uuid(scene);
+
+		if (!name || !uuid)
+			continue;
+
+		auto link = config.sceneLinks.find(uuid);
+		infos.push_back({name, uuid, link == config.sceneLinks.end() ? std::string() : canvas->sceneNameByUuid(link->second)});
+	}
+
+	obs_frontend_source_list_free(&scenes);
+	return infos;
+}
+
+void SlDualController::sceneSelectByUser(const std::string &name)
+{
+	if (!canvas || !canvas->valid())
+		return;
+
+	const std::string before = canvas->activeSceneName();
+
+	sceneSetActive(name);
+
+	if (before == name || canvas->activeSceneName() != name)
+		return;
+
+	switchMainToLinkedScene(name);
+}
+
+void SlDualController::switchMainToLinkedScene(const std::string &verticalName)
+{
+	const std::string verticalUuid = canvas->sceneUuid(verticalName);
+
+	if (verticalUuid.empty())
+		return;
+
+	const bool studio = obs_frontend_preview_program_mode_active();
+
+	// A T-bar drag moves the transition by hand; main stays where it is, as in onMainTransitionStarted.
+	if (studio && obs_frontend_get_tbar_position() > 0)
+		return;
+
+	std::string changingUuid;
+
+	if (studio)
+	{
+		obs_source_t *preview = obs_frontend_get_current_preview_scene();
+		const char *previewUuid = preview ? obs_source_get_uuid(preview) : nullptr;
+		const char *previewName = preview ? obs_source_get_name(preview) : nullptr;
+
+		changingUuid = resolveMainSceneUuid(previewUuid ? previewUuid : "", previewName ? previewName : "");
+		obs_source_release(preview);
+	}
+	else
+	{
+		changingUuid = currentOnAirUuid();
+	}
+
+	auto changing = config.sceneLinks.find(changingUuid);
+
+	if (changing != config.sceneLinks.end() && changing->second == verticalUuid)
+		return;
+
+	for (const SlDualMainSceneLinkInfo &info : mainSceneLinkInfo())
+	{
+		if (info.verticalName != verticalName)
+			continue;
+
+		obs_source_t *target = obs_get_source_by_uuid(info.mainUuid.c_str());
+
+		if (!target)
+			return;
+
+		blog(LOG_INFO, SL_DUAL_LOG_PREFIX "vertical selection: switching main %s to '%s'", studio ? "preview" : "program", info.mainName.c_str());
+
+		if (studio)
+			obs_frontend_set_current_preview_scene(target);
+		else
+			obs_frontend_set_current_scene(target);
+
+		obs_source_release(target);
+		return;
+	}
+}
+
 void SlDualController::pruneSceneLinks()
 {
 	size_t pruned = 0;
@@ -865,6 +969,10 @@ SlDualSceneLinkResult SlDualController::setSceneLink(const std::string &mainName
 	{
 		config.sceneLinks.erase(mainUuid);
 		obs_frontend_save();
+
+		if (scenesDock)
+			scenesDock->refreshLinkIndicators();
+
 		return SlDualSceneLinkResult::Ok;
 	}
 
@@ -875,6 +983,9 @@ SlDualSceneLinkResult SlDualController::setSceneLink(const std::string &mainName
 
 	config.sceneLinks[mainUuid] = verticalUuid;
 	obs_frontend_save();
+
+	if (scenesDock)
+		scenesDock->refreshLinkIndicators();
 
 	if (mainUuid == currentOnAirUuid())
 	{
@@ -1111,8 +1222,17 @@ void SlDualController::onFrontendEvent(enum obs_frontend_event event)
 			Qt::QueuedConnection);
 		break;
 	}
+	case OBS_FRONTEND_EVENT_SCENE_LIST_CHANGED: {
+		if (scenesDock)
+			scenesDock->refreshLinkIndicators();
+		break;
+	}
 	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGING: {
 		onCollectionChanging();
+		break;
+	}
+	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CLEANUP: {
+		onCollectionCleanup();
 		break;
 	}
 	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED: {
@@ -1186,8 +1306,67 @@ void SlDualController::onCollectionChanging()
 	refreshSceneUi();
 }
 
+// When a scene outlives the clear, OBS keeps saving disabled and drops every later frontend event, CHANGED included,
+// so the absence of CHANGED is the only sign of it.
+void SlDualController::onCollectionCleanup()
+{
+	if (m_exitCleanupDone)
+		return;
+
+	m_collectionChangePending = true;
+	m_loadCallbackSeen = false;
+	scheduleCollectionChangeCheck(++m_collectionChangeSerial);
+}
+
+void SlDualController::scheduleCollectionChangeCheck(unsigned serial)
+{
+	QTimer::singleShot(kCollectionCheckDelayMs, qApp, [serial]() {
+		if (SlDualController *controller = SlDualOutput::instance().m_controller.get())
+			controller->checkCollectionChange(serial);
+	});
+}
+
+void SlDualController::checkCollectionChange(unsigned serial)
+{
+	if (!m_collectionChangePending || serial != m_collectionChangeSerial)
+		return;
+
+	// A nested loop (a dialog during the load) means the load may still be running.
+	if (QThread::currentThread()->loopLevel() > 1)
+	{
+		scheduleCollectionChangeCheck(serial);
+		return;
+	}
+
+	// Back in the top-level loop the load has returned, and it sends CHANGED before it does.
+	m_collectionChangePending = false;
+	collectionClearFailed = true;
+	blog(LOG_ERROR, SL_DUAL_LOG_PREFIX "scene collection change did not complete (OBS kept saving disabled, likely orphaned sources); restart OBS");
+}
+
 void SlDualController::onCollectionChanged()
 {
+	m_collectionChangePending = false;
+
+	if (collectionClearFailed)
+	{
+		collectionClearFailed = false;
+		blog(LOG_INFO, SL_DUAL_LOG_PREFIX "scene collection change completed after all");
+	}
+
+	// OBS never calls the load callback for a collection with no file, so `config` still holds the previous
+	// collection's settings. Only `enabled` follows the user across collections.
+	if (!m_loadCallbackSeen)
+	{
+		const bool enabled = config.enabled;
+
+		resetConfigToDefaults();
+		config.enabled = enabled;
+
+		if (transitions)
+			transitions->rebuild(config);
+	}
+
 	// The save callback has already applied this collection's settings to `config` during load, defaults
 	// included, so `enabled` can differ from the collection we came from and the docks have to follow it.
 	syncDocksToEnabled();
@@ -1207,6 +1386,7 @@ void SlDualController::onExit()
 	if (m_exitCleanupDone)
 		return;
 	m_exitCleanupDone = true;
+	m_collectionChangePending = false;
 
 	unhookMainChannel();
 
@@ -1259,6 +1439,8 @@ void SlDualController::onSaveLoad(obs_data_t *saveData, bool saving)
 	}
 	else
 	{
+		m_loadCallbackSeen = true;
+
 		obs_data_t *data = obs_data_get_obj(saveData, kSaveKey);
 
 		if (data)

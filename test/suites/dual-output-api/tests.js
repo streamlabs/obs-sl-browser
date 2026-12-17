@@ -657,6 +657,78 @@
     });
   });
 
+  function currentMain() {
+    return call("obs_get_current_scene").then(function (r) { return checkOk(r, "current main scene").name; });
+  }
+
+  // 15
+  test("selecting a vertical scene through the API never switches main", function (ctx) {
+    return prepare(ctx, ctx.h1, ctx.lv1).then(function () {
+      return link(ctx.h1, ctx.lv1);
+    }).then(function () {
+      return link(ctx.h2, ctx.lv2);
+    }).then(function () {
+      return sleep(2500);
+    }).then(function () {
+      return setVertical(ctx.lv2);
+    }).then(function () {
+      // longer than main's 2000 ms fade, so a switch that started now would have shown
+      return sleep(2500);
+    }).then(function () {
+      return currentMain();
+    }).then(function (main) {
+      check(main === ctx.h1, "main moved to " + main + " after a vertical selection");
+      return activeVertical();
+    }).then(function (active) {
+      check(active === ctx.lv2, "the manual vertical selection did not stick: " + active);
+    });
+  });
+
+  // 16
+  test("a link follow does not bounce main to the first linked scene", function (ctx) {
+    var lmA = PREFIX + "lmA";
+    var lmB = PREFIX + "lmB";
+
+    function followAndSettle(main) {
+      return setVertical(ctx.lv1).then(function () {
+        return setMain(main);
+      }).then(function () {
+        return waitActive(ctx.lv2, 5000);
+      }).then(function (ms) {
+        check(ms >= 0, "main on " + main + " did not bring the vertical canvas to " + ctx.lv2);
+        return sleep(2500);
+      }).then(function () {
+        return currentMain();
+      }).then(function (current) {
+        check(current === main, "main bounced to " + current + " after following the link from " + main);
+        return activeVertical();
+      }).then(function (active) {
+        check(active === ctx.lv2, "the vertical canvas ended on " + active);
+      });
+    }
+
+    return call("obs_create_scene", lmA).then(function (r) {
+      checkOk(r, "create " + lmA);
+      return call("obs_create_scene", lmB);
+    }).then(function (r) {
+      checkOk(r, "create " + lmB);
+      return link(lmA, ctx.lv2);
+    }).then(function () {
+      return link(lmB, ctx.lv2);
+    }).then(function () {
+      return prepare(ctx, ctx.h1, ctx.lv1);
+    }).then(function () {
+      // whichever of the two is second in the main dock is the one a misplaced reverse switch would move
+      return followAndSettle(lmA);
+    }).then(function () {
+      return followAndSettle(lmB);
+    }).then(function () {
+      return link(lmA, "");
+    }).then(function () {
+      return link(lmB, "");
+    });
+  });
+
   test("stream settings round-trip", function (ctx) {
     return call("dualoutput_getStreamSettings").then(function (before) {
       ctx.settingsBefore = checkOk(before, "getStreamSettings");

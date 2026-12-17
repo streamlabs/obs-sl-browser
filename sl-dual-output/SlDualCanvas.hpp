@@ -84,7 +84,9 @@ public:
 	// Removes any scene by name. A background scene goes without disturbing the active one, so deleting
 	// it never puts it on air; the active scene still goes through removeActiveScene().
 	bool removeScene(const std::string &name);
-	bool renameActiveScene(const std::string &newName);
+
+	// False for an empty or taken new name, or a missing old one.
+	bool renameScene(const std::string &oldName, const std::string &newName);
 
 	// Channel 0 holds the transition (like the main output's channel 0); scene switches obs_transition_start through it.
 	// The reference drops on detach; the controller re-applies it after every (re)attach.
