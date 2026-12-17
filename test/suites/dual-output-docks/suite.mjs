@@ -33,6 +33,7 @@ const near = (a, b) => Math.abs(a - b) <= TOLERANCE;
 
 export default {
 	name: "dual-output-docks",
+	showObs: true,
 	description: "the vertical docks keep their layout across disable/enable, collection switches and restarts",
 	collection: "DualOutputDocks.json",
 	timeoutMs: 300000,
