@@ -202,8 +202,13 @@ void SlDualCanvas::detach()
 {
 	swapActiveScene(nullptr);
 
+	if (m_canvas)
+		obs_canvas_set_channel(m_canvas, 0, nullptr);
+
 	if (m_transition)
 	{
+		// The transition outlives the canvas in SlDualTransitions; its A/B refs would keep the scenes alive.
+		obs_transition_clear(m_transition);
 		obs_source_release(m_transition);
 		m_transition = nullptr;
 	}
@@ -211,7 +216,6 @@ void SlDualCanvas::detach()
 	if (!m_canvas)
 		return;
 
-	obs_canvas_set_channel(m_canvas, 0, nullptr);
 	obs_canvas_release(m_canvas);
 	m_canvas = nullptr;
 }
@@ -411,7 +415,13 @@ void SlDualCanvas::setTransition(obs_source_t *transition)
 		setChannelToActive();
 
 	if (old)
+	{
+		// swap_end already cleared it on the handover path
+		if (!(m_transition && m_canvas))
+			obs_transition_clear(old);
+
 		obs_source_release(old);
+	}
 }
 
 void SlDualCanvas::deselectAllInActive()
@@ -568,9 +578,9 @@ bool SlDualCanvas::removeScene(const std::string &name)
 	return true;
 }
 
-bool SlDualCanvas::renameActiveScene(const std::string &newName)
+bool SlDualCanvas::renameScene(const std::string &oldName, const std::string &newName)
 {
-	if (!m_canvas || !m_activeScene || newName.empty())
+	if (!m_canvas || oldName.empty() || newName.empty())
 		return false;
 
 	if (obs_scene_t *existing = findSceneByName(newName))
@@ -579,7 +589,13 @@ bool SlDualCanvas::renameActiveScene(const std::string &newName)
 		return false;
 	}
 
-	obs_source_set_name(obs_scene_get_source(m_activeScene), newName.c_str());
+	obs_scene_t *scene = findSceneByName(oldName);
+
+	if (!scene)
+		return false;
+
+	obs_source_set_name(obs_scene_get_source(scene), newName.c_str());
+	obs_scene_release(scene);
 	return true;
 }
 
