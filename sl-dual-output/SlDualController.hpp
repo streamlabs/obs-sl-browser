@@ -135,6 +135,9 @@ private: // event details
 	// Safe to call repeatedly; used at init, FINISHED_LOADING and collection changes, since the frontend owns canvas lifetime per collection.
 	void ensureCanvas();
 
+	// Tells the facade's callback when availability or its error changed since the last call, so repeated settle points stay quiet.
+	void publishAvailability(const std::string &error = {});
+
 private: // scene links
 	// Deferred and deduped on the on-air main scene: SCENE_CHANGED fires for every transition stop, and for forced
 	// switches before channel 0 has settled.
@@ -226,6 +229,8 @@ private:
 	bool m_loadCallbackSeen = true;
 	// Set from STREAMING_STARTING and cleared at STOPPED, covering the window obs_frontend_streaming_active() misses.
 	bool m_mainStreamStarting = false;
+	bool m_publishedAvailable = false;
+	std::string m_publishedError;
 	std::string m_lastOnAirUuid;
 	// Private studio-mode copy UUID -> public scene UUID, so a renamed original still resolves.
 	mutable std::unordered_map<std::string, std::string> m_privateScenePublicUuid;
