@@ -383,8 +383,9 @@ public:
 			//	Revises stream settings with the provided params
 			//		'service' can be "rtmp_custom" : "rtmp_common"
 			//	Optional 'serviceName' is a services.json name ("Twitch"), used only with "rtmp_common"; 'server' may be "auto". An unrecognised name errors and keeps the previous service.
-			//		Example arg1 = { "type": "rtmp_common", "service": "Twitch", "server": "auto", "eb_config_url_present": true }
-			//		'eb_config_url_present' is true when the service advertises an Enhanced Broadcasting configuration url. Failure is { "error": "." }
+			//		Example arg1 = { "type": "rtmp_common", "service": "Twitch", "server": "auto", "eb_config_url_present": true, "eb_will_attempt": bool, "eb_needs_rebuild": bool }
+			//		'eb_config_url_present' is true when the service advertises an Enhanced Broadcasting configuration url. 'eb_will_attempt' and 'eb_needs_rebuild' are as in dualoutput_getState, for the new service. Failure is { "error": "." }
+			//	Refused with { "error": "." } while the main stream is live, starting or preparing.
 			{"obs_set_stream_settings", JS_SET_STREAMSETTINGS},
 
 			// .(@function(arg1))
@@ -628,20 +629,27 @@ public:
 			// .(@function(arg1))
 			//		Example arg1 = { "available": bool, "enabled": bool, "canvas": { "width": 1080, "height": 1920 },
 			//			"active_scene": ".", "scenes": [ "." ], "scene_links": [ ... as dualoutput_getSceneLinks ], "stream_state": "idle|starting|live|reconnecting|stopping",
-			//			"output_mode": "rtmp|enhanced_broadcasting", "eb_available": bool, "eb_profile_enabled": bool, "collection_clear_failed": bool }
+			//			"output_mode": "rtmp|enhanced_broadcasting", "eb_available": bool, "eb_profile_enabled": bool, "eb_will_attempt": bool, "eb_needs_rebuild": bool,
+			//			"eb_canvas_claimed": bool, "main_stream": "idle|preparing|multitrack|single|unknown", "vertical_in_main_stream": bool, "collection_clear_failed": bool }
 			//	'available' is false until the canvas is attached; everything else is still readable before then.
 			//	'collection_clear_failed' is a state, not an event: true while a scene collection change is known not to have completed and OBS kept saving disabled. The frontend should show a restart-OBS message while it is true and hide it when it is false.
-			//	'eb_available' reports whether the main stream is using OBS multitrack, without which
-			//		"enhanced_broadcasting" mode has nothing to attach to. It follows the running OBS version's rule (32.0.1+: the profile flag and
+			//	'eb_available' is 'eb_will_attempt' and the current service can get a multitrack config, without which
+			//		"enhanced_broadcasting" mode has nothing to attach to. The rule follows the running OBS version (32.0.1+: the profile flag and
 			//		either a service advertising a configuration url or an rtmp_custom service with a non-empty enabled config override;
 			//		32.0.0 and 31.1.x: rtmp_custom never counts; 31.1.x: a never-touched flag counts as on for a service with a configuration url).
 			//	'eb_profile_enabled' is the raw profile flag. It is read when OBS builds its outputs, so changing it takes effect after a restart or settings Apply.
+			//	'eb_will_attempt' is whether OBS built its multitrack output, which it does once per output rebuild (startup, profile switch, settings Apply).
+			//	'eb_needs_rebuild' is true when the flag or service changed since, so the next start behaves differently. Restart OBS or switch profiles.
+			//	'eb_canvas_claimed' is true when the profile hands the vertical canvas to OBS as its Additional Canvas.
+			//	'main_stream' describes the current main stream attempt: "preparing" until OBS has its config, then "multitrack" or "single" (OBS
+			//		fell back to one track, so in "enhanced_broadcasting" mode the vertical canvas goes nowhere). "unknown" in a build without dual output.
+			//	'vertical_in_main_stream' is true when the main stream's multitrack output is encoding the vertical canvas.
 			{"dualoutput_getState", JS_DUALOUTPUT_GET_STATE},
 
 			// .(@function(arg1), @bool_enabled)
 			//	Shows/hides the vertical docks and gates streaming. The canvas stays registered either way,
 			//		so its scenes survive a round trip through disabled.
-			//	Disabling is refused while the main stream is running in "enhanced_broadcasting" mode: OBS
+			//	Disabling is refused while the main stream is live or starting in "enhanced_broadcasting" mode: OBS
 			//		picked the canvas up when it prepared that stream and will not let go mid-stream, so
 			//		reporting it disabled would be a lie. Stop the main stream first.
 			{"dualoutput_setEnabled", JS_DUALOUTPUT_SET_ENABLED},
@@ -657,9 +665,9 @@ public:
 			//	"enhanced_broadcasting" - the canvas is handed to OBS as its Additional Canvas and the main
 			//		stream carries it; our own output is stopped and dualoutput_startStream is refused.
 			//	Only one of the two ever runs: both at once would encode and send the canvas twice.
-			//	Refused while the main stream is running, including while it is still connecting - OBS reads
-			//		the canvas claim once when it prepares the stream, so a switch after that point cannot
-			//		take effect and would let both outputs send at once. Stop the main stream first.
+			//	Refused while the main stream is preparing, starting or live - OBS reads the canvas claim once when it
+			//		prepares the stream, so a switch after that point cannot take effect and would let both outputs
+			//		send at once. Stop the main stream first.
 			{"dualoutput_setOutputMode", JS_DUALOUTPUT_SET_OUTPUT_MODE},
 
 			// .(@function(arg1), @settings_jsonStr)
@@ -687,7 +695,7 @@ public:
 
 			// .(@function(arg1))
 			//	Only meaningful in "rtmp" mode. Returns as soon as the output is accepted, not once connected -
-			//		poll dualoutput_getState for the outcome.
+			//		poll dualoutput_getState for the outcome. Refused while the main stream is preparing.
 			//		Example arg1 = { "stream_state": "starting" }
 			{"dualoutput_startStream", JS_DUALOUTPUT_START_STREAM},
 

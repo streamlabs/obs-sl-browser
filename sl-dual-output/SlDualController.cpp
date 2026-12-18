@@ -18,6 +18,7 @@
 #include <QMainWindow>
 #include <QMetaObject>
 #include <QScreen>
+#include <QSignalMapper>
 #include <QThread>
 #include <QTimer>
 #include <QWindow>
@@ -224,6 +225,7 @@ bool SlDualController::init()
 	obs_frontend_add_save_callback(saveThunk, this);
 	m_callbacksRegistered = true;
 	hookMainChannel();
+	connectMainStreamSignals();
 
 	blog(LOG_INFO, SL_DUAL_LOG_PREFIX "ready (canvas %ux%u%s)", config.canvasWidth, config.canvasHeight, canvas->valid() ? "" : ", attach deferred until collection load");
 	return true;
@@ -285,6 +287,13 @@ void SlDualController::ensureCanvas()
 void SlDualController::shutdown()
 {
 	unhookMainChannel();
+	disconnectMainStreamSignals();
+
+	if (m_ebHandler)
+	{
+		obs_weak_output_release(m_ebHandler);
+		m_ebHandler = nullptr;
+	}
 
 	if (m_callbacksRegistered)
 	{
@@ -328,6 +337,12 @@ bool SlDualController::startStream()
 		return false;
 	}
 
+	if (m_mainStreamPreparing)
+	{
+		blog(LOG_WARNING, SL_DUAL_LOG_PREFIX "start ignored: the main stream is preparing");
+		return false;
+	}
+
 	return output->start(config, canvas->video());
 }
 
@@ -344,7 +359,135 @@ bool SlDualController::streamBusy() const
 
 bool SlDualController::mainStreamBusy() const
 {
-	return m_mainStreamStarting || obs_frontend_streaming_active();
+	return m_mainStreamPreparing || m_mainStreamStarting || obs_frontend_streaming_active();
+}
+
+void SlDualController::refreshEbMirror()
+{
+	obs_output_t *handlerOutput = obs_frontend_get_recording_output();
+
+	// Not built yet, so there is nothing to compare with.
+	if (!handlerOutput)
+		return;
+
+	if (!m_ebHandler || !obs_weak_output_references_output(m_ebHandler, handlerOutput))
+	{
+		if (m_ebHandler)
+			obs_weak_output_release(m_ebHandler);
+
+		m_ebHandler = obs_output_get_weak_output(handlerOutput);
+		m_ebWillAttempt = slDualEbDecision().willBuild;
+		blog(LOG_INFO, SL_DUAL_LOG_PREFIX "OBS output handler seen, multitrack %s", m_ebWillAttempt ? "built" : "not built");
+	}
+
+	obs_output_release(handlerOutput);
+}
+
+SlDualEbState SlDualController::ebState()
+{
+	refreshEbMirror();
+
+	SlDualEbState state;
+	state.willAttempt = m_ebWillAttempt;
+	state.needsRebuild = slDualEbDecision().willBuild != m_ebWillAttempt;
+
+	if (config_t *profile = obs_frontend_get_profile_config(); profile && canvas && canvas->valid())
+	{
+		const char *claim = config_get_string(profile, "Stream1", "MultitrackExtraCanvas");
+		const char *ours = obs_canvas_get_uuid(canvas->canvasHandle());
+		state.canvasClaimed = claim && ours && strcmp(claim, ours) == 0;
+	}
+
+	if (m_mainRoute == MainRoute::Multitrack)
+		state.mainStream = "multitrack";
+	else if (m_mainRoute == MainRoute::Single)
+		state.mainStream = "single";
+	else if (m_mainStreamPreparing)
+		state.mainStream = "preparing";
+
+	state.verticalInMainStream = m_verticalInMainStream;
+	return state;
+}
+
+void SlDualController::connectMainStreamSignals()
+{
+	QMainWindow *mainWindow = static_cast<QMainWindow *>(obs_frontend_get_main_window());
+
+	if (!mainWindow)
+		return;
+
+	// QSignalMapper is a ready-made slot for a signal this plugin cannot name at compile time.
+	auto hook = [mainWindow](std::unique_ptr<QSignalMapper> &mapper, const char *signal, auto handler) {
+		mapper = std::make_unique<QSignalMapper>();
+		mapper->setMapping(mainWindow, 0);
+		if (!QObject::connect(mainWindow, signal, mapper.get(), SLOT(map())))
+			blog(LOG_WARNING, SL_DUAL_LOG_PREFIX "could not connect to the main window signal %s", signal);
+
+		QObject::connect(mapper.get(), &QSignalMapper::mappedInt, mapper.get(), handler);
+	};
+
+	hook(m_preparingSignal, SIGNAL(StreamingPreparing()), [this](int) { onMainStreamPreparing(); });
+	hook(m_stoppedSignal, SIGNAL(StreamingStopped(bool)), [this](int) { onMainStreamStopped(); });
+}
+
+void SlDualController::disconnectMainStreamSignals()
+{
+	m_preparingSignal.reset();
+	m_stoppedSignal.reset();
+}
+
+void SlDualController::onMainStreamPreparing()
+{
+	m_mainStreamPreparing = true;
+	blog(LOG_INFO, SL_DUAL_LOG_PREFIX "main stream preparing");
+}
+
+// Also the only notice of a start that failed after STREAMING_STARTING: no STREAMING_STOPPED follows it.
+void SlDualController::onMainStreamStopped()
+{
+	m_mainStreamPreparing = false;
+	m_mainStreamStarting = false;
+	m_mainRoute = MainRoute::None;
+	m_verticalInMainStream = false;
+}
+
+void SlDualController::recordMainStreamRoute()
+{
+	m_mainStreamPreparing = false;
+	m_mainRoute = MainRoute::Single;
+	m_verticalInMainStream = false;
+
+	obs_output_t *streaming = obs_frontend_get_streaming_output();
+
+	if (!streaming)
+		return;
+
+	const char *name = obs_output_get_name(streaming);
+
+	if (name && strcmp(name, "rtmp multitrack video") == 0)
+	{
+		m_mainRoute = MainRoute::Multitrack;
+		video_t *ours = canvas && canvas->valid() ? canvas->video() : nullptr;
+
+		for (size_t i = 0; ours; ++i)
+		{
+			obs_encoder_t *encoder = obs_output_get_video_encoder2(streaming, i);
+
+			if (!encoder)
+				break;
+
+			if (obs_encoder_parent_video(encoder) == ours)
+			{
+				m_verticalInMainStream = true;
+				break;
+			}
+		}
+	}
+
+	obs_output_release(streaming);
+
+	if (m_mainRoute == MainRoute::Single && config.enabled && config.outputMode == SlDualOutputMode::EnhancedBroadcasting)
+		blog(LOG_WARNING, SL_DUAL_LOG_PREFIX "enhanced_broadcasting mode, but the main stream fell back to a single track; the vertical canvas is not being sent");
 }
 
 bool SlDualController::canvasSizeLocked() const
@@ -462,7 +605,7 @@ bool SlDualController::setOutputMode(SlDualOutputMode mode)
 	// exists to prevent. Refused until the main stream stops, the same way a resize is.
 	if (mainStreamBusy())
 	{
-		blog(LOG_WARNING, SL_DUAL_LOG_PREFIX "output mode change refused: the main stream is live");
+		blog(LOG_WARNING, SL_DUAL_LOG_PREFIX "output mode change refused: the main stream is live or starting");
 		return false;
 	}
 
@@ -1176,10 +1319,11 @@ void SlDualController::onFrontendEvent(enum obs_frontend_event event)
 	{
 	case OBS_FRONTEND_EVENT_STREAMING_STARTING: {
 		m_mainStreamStarting = true;
+		recordMainStreamRoute();
 		break;
 	}
 	case OBS_FRONTEND_EVENT_STREAMING_STOPPED: {
-		m_mainStreamStarting = false;
+		onMainStreamStopped();
 		break;
 	}
 	case OBS_FRONTEND_EVENT_STREAMING_STARTED: {
@@ -1227,10 +1371,12 @@ void SlDualController::onFrontendEvent(enum obs_frontend_event event)
 	}
 	case OBS_FRONTEND_EVENT_PROFILE_CHANGED: {
 		loadProfileDestination();
+		refreshEbMirror();
 		break;
 	}
 	case OBS_FRONTEND_EVENT_FINISHED_LOADING: {
 		m_frontendLoaded = true;
+		refreshEbMirror();
 		placeDocksWithoutSavedPlacement();
 
 		// DockState is applied by now. It may have shown a dock while disabled, or hidden one a previous disabled session remembered.
@@ -1372,6 +1518,7 @@ void SlDualController::onExit()
 	m_collectionChangePending = false;
 
 	unhookMainChannel();
+	disconnectMainStreamSignals();
 
 	// Full teardown while the frontend is still alive (the collection was already saved: SaveProjectNow runs before OBS_FRONTEND_EVENT_EXIT).
 	// Holding canvas/scene refs into obs_module_unload extends libobs object lifetimes past the frontend's own teardown; release now,

@@ -4,10 +4,54 @@
 #define SL_DUAL_ENABLED 1
 #endif
 
+#include <obs.hpp>
+#include <obs-frontend-api.h>
+#include <util/config-file.h>
+
+#include <cstring>
+
+SlDualEbDecision slDualEbDecision()
+{
+	SlDualEbDecision decision;
+	config_t *profile = obs_frontend_get_profile_config();
+	obs_service_t *service = obs_frontend_get_streaming_service(); // borrowed
+
+	if (!profile)
+		return decision;
+
+	const bool flagSet = config_has_user_value(profile, "Stream1", "EnableMultitrackVideo");
+	decision.profileEnabled = config_get_bool(profile, "Stream1", "EnableMultitrackVideo");
+
+	if (!service)
+		return decision;
+
+	const char *overrideText = config_get_string(profile, "Stream1", "MultitrackVideoConfigOverride");
+	const bool configOverride = config_get_bool(profile, "Stream1", "MultitrackVideoConfigOverrideEnabled") && overrideText && *overrideText;
+
+	const char *serviceId = obs_service_get_id(service);
+	const bool isCustom = serviceId && strcmp(serviceId, "rtmp_custom") == 0;
+
+	OBSDataAutoRelease settings = obs_service_get_settings(service);
+	const bool hasUrl = obs_data_has_user_value(settings, "multitrack_video_configuration_url");
+	const char *url = obs_data_get_string(settings, "multitrack_video_configuration_url");
+
+	const uint32_t obsVersion = obs_get_version();
+
+	if (obsVersion < MAKE_SEMANTIC_VERSION(32, 0, 0))
+		decision.willBuild = flagSet ? decision.profileEnabled : hasUrl;
+	else if (obsVersion < MAKE_SEMANTIC_VERSION(32, 0, 1))
+		decision.willBuild = decision.profileEnabled && hasUrl;
+	else
+		decision.willBuild = decision.profileEnabled && (hasUrl || isCustom);
+
+	// Before 32.0.1 an rtmp_custom override also needs OBS's multitrack developer mode, which a plugin can't see.
+	const bool customServed = configOverride && obsVersion >= MAKE_SEMANTIC_VERSION(32, 0, 1);
+	decision.served = isCustom ? customServed : (url && *url);
+	return decision;
+}
+
 #if !SL_DUAL_ENABLED
 // Stub build (obs.ver below the canvas API floor): the public surface exists and does nothing, so the plugin's callers stay put.
-
-#include <obs.h>
 
 // never instantiated
 class SlDualController
@@ -89,6 +133,19 @@ bool SlDualOutput::canvasSizeLocked() const
 {
 	return false;
 }
+bool SlDualOutput::mainStreamBusy() const
+{
+	return obs_frontend_streaming_active();
+}
+SlDualEbState SlDualOutput::ebState()
+{
+	// No output handler mirror here, so the decision is as of now and a rebuild is never reported.
+	SlDualEbState state;
+	state.willAttempt = slDualEbDecision().willBuild;
+	state.mainStream = "unknown";
+	return state;
+}
+void SlDualOutput::refreshEbMirror() {}
 bool SlDualOutput::startStream()
 {
 	return false;
@@ -259,6 +316,29 @@ bool SlDualOutput::setOutputMode(SlDualOutputMode mode)
 bool SlDualOutput::canvasSizeLocked() const
 {
 	return available() && m_controller->canvasSizeLocked();
+}
+
+bool SlDualOutput::mainStreamBusy() const
+{
+	return m_controller ? m_controller->mainStreamBusy() : obs_frontend_streaming_active();
+}
+
+SlDualEbState SlDualOutput::ebState()
+{
+	if (!m_controller)
+	{
+		SlDualEbState state;
+		state.willAttempt = slDualEbDecision().willBuild;
+		return state;
+	}
+
+	return m_controller->ebState();
+}
+
+void SlDualOutput::refreshEbMirror()
+{
+	if (m_controller)
+		m_controller->refreshEbMirror();
 }
 
 bool SlDualOutput::startStream()
