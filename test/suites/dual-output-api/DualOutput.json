@@ -2,6 +2,8 @@
     "name": "DualOutput",
     "current_scene": "Horizontal One",
     "current_program_scene": "Horizontal One",
+    "current_transition": "Fade",
+    "transition_duration": 2000,
     "scene_order": [
         {
             "name": "Horizontal One"
