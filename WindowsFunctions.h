@@ -1,17 +1,72 @@
 #pragma once
 
 #include <string>
+#include <filesystem>
 #include <windows.h>
+#include <ShlObj.h>
+#include <KnownFolders.h>
 #include <wininet.h>
 #include <fstream>
 #include <TlHelp32.h>
 
 #include "deps/minizip/unzip.h"
+#include "deps/minizip/iowin32.h"
 
 #pragma comment(lib, "wininet.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "ole32.lib")
 
 namespace WindowsFunctions
 {
+	// Empty on failure
+	static std::filesystem::path RoamingAppDataPath()
+	{
+		PWSTR known = nullptr;
+		std::filesystem::path result;
+
+		if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, nullptr, &known)))
+			result = known;
+
+		CoTaskMemFree(known);
+		return result;
+	}
+
+	// Non-throwing, unlike path::u8string()
+	static std::string PathToUtf8(const std::filesystem::path &path)
+	{
+		const std::wstring &wide = path.native();
+		if (wide.empty())
+			return {};
+
+		const int size = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), (int)wide.size(), nullptr, 0, nullptr, nullptr);
+		if (size <= 0)
+			return {};
+
+		std::string utf8(size, '\0');
+		WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), (int)wide.size(), utf8.data(), size, nullptr, nullptr);
+		return utf8;
+	}
+
+	// Non-throwing: invalid UTF-8 becomes U+FFFD
+	static std::filesystem::path Utf8ToPath(const std::string &utf8)
+	{
+		if (utf8.empty())
+			return {};
+
+		const int size = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), (int)utf8.size(), nullptr, 0);
+		if (size <= 0)
+			return {};
+
+		std::wstring wide(size, L'\0');
+		MultiByteToWideChar(CP_UTF8, 0, utf8.data(), (int)utf8.size(), wide.data(), size);
+		return wide;
+	}
+
+	static std::filesystem::path PathFromUtf8(const char *utf8)
+	{
+		return utf8 ? Utf8ToPath(utf8) : std::filesystem::path{};
+	}
+
 	static void ForceForegroundWindow(HWND focusOnWindowHandle)
 	{
 		int style = GetWindowLong(focusOnWindowHandle, GWL_STYLE);
@@ -38,7 +93,11 @@ namespace WindowsFunctions
 
 	static bool Unzip(const std::string &filepath, std::vector<std::string> &output)
 	{
-		unzFile zipFile = unzOpen(filepath.c_str());
+		const std::filesystem::path zipPath = Utf8ToPath(filepath);
+
+		zlib_filefunc64_def fileFuncs;
+		fill_win32_filefunc64W(&fileFuncs);
+		unzFile zipFile = unzOpen2_64(zipPath.c_str(), &fileFuncs);
 		if (!zipFile)
 		{
 			// Failed to open the zip file
@@ -65,7 +124,7 @@ namespace WindowsFunctions
 				return false;
 			}
 
-			std::filesystem::path fullOutputPath = std::filesystem::path(filepath).parent_path() / filename;
+			std::filesystem::path fullOutputPath = zipPath.parent_path() / filename;
 
 			if (filename[strlen(filename) - 1] == '/')
 			{
@@ -100,7 +159,7 @@ namespace WindowsFunctions
 				} while (error > 0);
 
 				outFile.close();
-				auto fpstr = fullOutputPath.string();
+				auto fpstr = PathToUtf8(fullOutputPath);
 
 				// Use '\' for all just because
 				for (size_t i = 0; i < fpstr.size(); ++i)
@@ -160,7 +219,8 @@ namespace WindowsFunctions
 		char dataReceived[4096];
 		DWORD numberOfBytesRead = 0;
 
-		std::ofstream outFile(filename, std::ios::binary);
+		const std::filesystem::path outPath = Utf8ToPath(filename);
+		std::ofstream outFile(outPath, std::ios::binary);
 		if (!outFile.is_open())
 		{
 			//blog(LOG_ERROR, "DownloadFile: Could not open std::ofstream outFile, last error = %d\n", GetLastError());
@@ -183,7 +243,8 @@ namespace WindowsFunctions
 		if (totalBytesRead != contentLength)
 		{
 			//blog(LOG_ERROR, "DownloadFile: Incomplete download, last error = %d\n", GetLastError());
-			std::remove(filename.c_str());
+			std::error_code ec;
+			std::filesystem::remove(outPath, ec);
 			return false;
 		}
 
@@ -356,7 +417,7 @@ namespace WindowsFunctions
 
 	static bool InstallFont(const char *fontPath)
 	{
-		if (AddFontResourceA(fontPath))
+		if (AddFontResourceW(Utf8ToPath(fontPath).c_str()))
 		{
 			PostMessage(HWND_BROADCAST, WM_FONTCHANGE, 0, 0);
 			return true;
