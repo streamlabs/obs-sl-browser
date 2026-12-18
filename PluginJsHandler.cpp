@@ -4675,37 +4675,46 @@ void PluginJsHandler::JS_DUALOUTPUT_GET_STATE(const json11::Json &params, std::s
 		for (const std::string &name : dual.sceneNames())
 			scenes.push_back(Json(name));
 
-		// The profile flag alone does not mean the main stream carries multitrack: the service also needs a
-		//	configuration url, or for rtmp_custom a config override, else nothing would carry the vertical canvas.
+		// eb_available = OBS builds its multitrack output (BasicOutputHandler's rule, which changed in 32.0.0 and 32.0.1)
+		//	and that output can get a config: a configuration url, or for rtmp_custom an enabled override.
 		bool ebProfileEnabled = false;
+		bool ebProfileFlagSet = false;
 		bool configOverride = false;
 
 		if (config_t *profile = obs_frontend_get_profile_config())
 		{
 			ebProfileEnabled = config_get_bool(profile, "Stream1", "EnableMultitrackVideo");
+			ebProfileFlagSet = config_has_user_value(profile, "Stream1", "EnableMultitrackVideo");
 
 			const char *overrideText = config_get_string(profile, "Stream1", "MultitrackVideoConfigOverride");
 			configOverride = config_get_bool(profile, "Stream1", "MultitrackVideoConfigOverrideEnabled") && overrideText && *overrideText;
 		}
 
-		bool ebAvailable = ebProfileEnabled;
+		bool ebAvailable = false;
 
-		if (ebAvailable)
+		// Borrowed, like the other obs_frontend_get_streaming_service() callers here.
+		if (obs_service_t *service = obs_frontend_get_streaming_service())
 		{
-			// Borrowed, like the other obs_frontend_get_streaming_service() callers here.
-			obs_service_t *service = obs_frontend_get_streaming_service();
-			const char *serviceId = service ? obs_service_get_id(service) : nullptr;
+			const char *serviceId = obs_service_get_id(service);
 			bool isCustom = serviceId && strcmp(serviceId, "rtmp_custom") == 0;
-			bool serviceSupports = isCustom && configOverride;
 
-			if (!isCustom && service)
-			{
-				OBSDataAutoRelease settings = obs_service_get_settings(service);
-				const char *url = obs_data_get_string(settings, "multitrack_video_configuration_url");
-				serviceSupports = url && *url;
-			}
+			OBSDataAutoRelease settings = obs_service_get_settings(service);
+			bool hasUrl = obs_data_has_user_value(settings, "multitrack_video_configuration_url");
+			const char *url = obs_data_get_string(settings, "multitrack_video_configuration_url");
 
-			ebAvailable = serviceSupports;
+			const uint32_t obsVersion = obs_get_version();
+			bool builds;
+
+			if (obsVersion < MAKE_SEMANTIC_VERSION(32, 0, 0))
+				builds = ebProfileFlagSet ? ebProfileEnabled : hasUrl;
+			else if (obsVersion < MAKE_SEMANTIC_VERSION(32, 0, 1))
+				builds = ebProfileEnabled && hasUrl;
+			else
+				builds = ebProfileEnabled && (hasUrl || isCustom);
+
+			// Before 32.0.1 an rtmp_custom override also needs OBS's multitrack developer mode, which a plugin can't see.
+			bool customServed = configOverride && obsVersion >= MAKE_SEMANTIC_VERSION(32, 0, 1);
+			ebAvailable = builds && (isCustom ? customServed : (url && *url));
 		}
 
 		out_jsonReturn = Json(Json::object({
