@@ -31,6 +31,7 @@
  * rtmp://127.0.0.1 and never start it.
  */
 
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { results, until } from "../../harness/suite.mjs";
 import { sleep } from "../../harness/obs.mjs";
@@ -41,9 +42,10 @@ export default {
 	name: "dual-output-api",
 	description: "the vertical canvas api, and the isolation it rests on",
 	collection: "DualOutput.json",
-	timeoutMs: 240000,
+	timeoutMs: 420000,
 
-	async run({ cdp, dir, say }) {
+	async run(ctx) {
+		const { cdp, dir, say } = ctx;
 		const r = results();
 
 		// The page can connect before the collection, and with it the vertical canvas, has loaded
@@ -126,6 +128,75 @@ export default {
 				await cdp.call("dualoutput_removeScene", "__slt_pl2");
 				await cdp.call("dualoutput_setSceneLink", program, originalLink);
 			}
+		});
+
+		// OBS reads these profile keys when it builds its outputs, and nothing in the api writes them,
+		// so the flag matrix edits basic.ini while OBS is closed and restarts it. The throwaway profile
+		// is restored by the last restart.
+		if (!ctx.restart) {
+			r.skip("eb_available follows the profile flag, the service and the config override", "needs a launched OBS");
+			return [...summary.results, ...r.list];
+		}
+
+		const iniPath = join(ctx.configDir, "basic", "profiles", "SLTest", "basic.ini");
+		const stateOf = async () => ctx.cdp.call("dualoutput_getState");
+		const useService = (req) => ctx.cdp.call("obs_set_stream_settings", ...req);
+		const TWITCH = ["rtmp_common", "", "auto", false, "", "", "slt-key", "Twitch"];
+		const CUSTOM = ["rtmp_custom", "RTMP", "rtmp://127.0.0.1/slt-eb", false, "", "", "slt-key"];
+		const servicePath = join(ctx.configDir, "basic", "profiles", "SLTest", "service.json");
+		const serviceFile = existsSync(servicePath) ? readFileSync(servicePath, "utf8") : null;
+		let originalIni = null;
+
+		const restartWithKeys = async (keys) => {
+			await ctx.restart({
+				afterClose: () => {
+					originalIni ??= readFileSync(iniPath, "utf8");
+					const body = originalIni.replace(/^\[Stream1\][^[]*/m, "").trimEnd();
+					const lines = keys ? ["[Stream1]", ...Object.entries(keys).map(([k, v]) => `${k}=${v}`), ""] : [];
+					writeFileSync(iniPath, `${body}\n\n${lines.join("\n")}`, "utf8");
+				},
+			});
+			await until(async () => (await stateOf())?.available === true, { timeoutMs: 30000, everyMs: 250 });
+		};
+
+		const expectEb = async (req, available, enabled) => {
+			const set = await useService(req);
+			if (set.error) return `obs_set_stream_settings: ${set.error}`;
+			const s = await stateOf();
+			if (s.eb_available !== available) return `eb_available was ${s.eb_available}, expected ${available}`;
+			if (s.eb_profile_enabled !== enabled) return `eb_profile_enabled was ${s.eb_profile_enabled}, expected ${enabled}`;
+		};
+
+		await r.step("with the profile flag off, a Twitch service is not eb_available", () => expectEb(TWITCH, false, false));
+
+		let restarted = await r.step("OBS restarts with Enhanced Broadcasting on and the config override off", () =>
+			restartWithKeys({ EnableMultitrackVideo: "true", MultitrackVideoConfigOverrideEnabled: "false", MultitrackVideoConfigOverride: "{}" }));
+
+		if (restarted.status === "pass") {
+			await r.step("with the flag on, a Twitch service is eb_available", () => expectEb(TWITCH, true, true));
+			await r.step("with the flag on, rtmp_custom without an enabled override is not eb_available", () => expectEb(CUSTOM, false, true));
+
+			restarted = await r.step("OBS restarts with the config override on", () =>
+				restartWithKeys({ EnableMultitrackVideo: "true", MultitrackVideoConfigOverrideEnabled: "true", MultitrackVideoConfigOverride: "{}" }));
+
+			if (restarted.status === "pass") {
+				await r.step("rtmp_custom with an enabled override is eb_available", () => expectEb(CUSTOM, true, true));
+				await r.step("a Twitch service stays eb_available with the override on", () => expectEb(TWITCH, true, true));
+			}
+		}
+
+		// The main service was changed by the matrix above, so its file goes back along with the keys
+		await r.step("the profile and the main service are put back", async () => {
+			await ctx.restart({
+				afterClose: () => {
+					if (originalIni !== null) writeFileSync(iniPath, originalIni, "utf8");
+					if (serviceFile === null) rmSync(servicePath, { force: true });
+					else writeFileSync(servicePath, serviceFile, "utf8");
+				},
+			});
+			await until(async () => (await stateOf())?.available === true, { timeoutMs: 30000, everyMs: 250 });
+
+			if ((await stateOf()).eb_profile_enabled !== false) return "the profile flag is still on";
 		});
 
 		return [...summary.results, ...r.list];
