@@ -176,6 +176,9 @@ jobs:
         run: ./obs-sl-browser/CI/workflows/install_rundir.ps1
 
       - name: Run the suites
+        env:
+          # The runner's profile is disposable, so the root-deletion probe can run here.
+          SLB_TEST_ALLOW_ROOT_DELETE: "1"
         run: >
           node obs-sl-browser/test/run.mjs
           --obs "$pwd\obs-studio\build_x64\rundir\RelWithDebInfo\bin\64bit\obs64.exe"
