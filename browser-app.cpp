@@ -5,6 +5,9 @@
 
 #include <json11/json11.hpp>
 
+#include <array>
+#include <string_view>
+
 #include <windows.h>
 
 using namespace json11;
@@ -39,6 +42,51 @@ CefRefPtr<CefBrowserProcessHandler> BrowserApp::GetBrowserProcessHandler()
 
 void BrowserApp::OnRegisterCustomSchemes(CefRawPtr<CefSchemeRegistrar> registrar) {}
 
+#if CHROME_VERSION_BUILD > 6533
+void BrowserApp::OnContextInitialized()
+{
+	CefRefPtr<CefRequestContext> requestContext = CefRequestContext::GetGlobalContext();
+	CefRefPtr<CefValue> optionValue = CefValue::Create();
+
+	constexpr std::array<std::string_view, 18> kBrowserFeaturesToDisable{"autofill.credit_card_enabled",
+									     "autofill.enabled",
+									     "autofill.iban_enabled",
+									     "autofill.payment_card_benefits",
+									     "autofill.payment_cvc_storage",
+									     "autofill.profile_enabled",
+									     "autologin.enabled",
+									     "browser_labs_enabled",
+									     "credentials_enable_autosignin",
+									     "credentials_enable_service",
+									     "payments.can_make_payment_enabled",
+									     "printing.enabled",
+									     "search.suggest_enabled",
+									     "shopping_list_enabled",
+									     "side_panel.google_search_side_panel_enabled",
+									     "side_search.enabled",
+									     "translate.enabled",
+									     "url_keyed_anonymized_data_collection.enabled"};
+
+	constexpr std::array<std::string_view, 2> kBrowserFeaturesToEnable{"extensions.block_external_extensions", "extensions.disabled"};
+
+	optionValue->SetBool(false);
+	for (std::string_view feature : kBrowserFeaturesToDisable)
+	{
+		CefString errorMessage;
+		if (!requestContext->SetPreference(std::string(feature), optionValue.get(), errorMessage))
+			LOG(WARNING) << "SetPreference(" << feature << ") failed: " << errorMessage.ToString();
+	}
+
+	optionValue->SetBool(true);
+	for (std::string_view feature : kBrowserFeaturesToEnable)
+	{
+		CefString errorMessage;
+		if (!requestContext->SetPreference(std::string(feature), optionValue.get(), errorMessage))
+			LOG(WARNING) << "SetPreference(" << feature << ") failed: " << errorMessage.ToString();
+	}
+}
+#endif
+
 void BrowserApp::OnBeforeChildProcessLaunch(CefRefPtr<CefCommandLine> command_line)
 {
 	std::string pid = std::to_string(GetCurrentProcessId());
@@ -55,7 +103,7 @@ void BrowserApp::OnBeforeCommandLineProcessing(const CefString &, CefRefPtr<CefC
 		command_line->AppendSwitch("disable-gpu-compositing");
 	}
 
-	const char *disableFeaturesDefault = "CalculateNativeWinOcclusion,HardwareMediaKeyHandling,LiveCaption,MediaRouter,StorageNotificationService,WebBluetooth,EnableWindowsGamingInputDataFetcher";
+	const char *disableFeaturesDefault = "CalculateNativeWinOcclusion,HardwareMediaKeyHandling,LiveCaption,LocalNetworkAccessChecksWebSockets,MediaRouter,StorageNotificationService,WebBluetooth,EnableWindowsGamingInputDataFetcher";
 
 	// Don't override existing, as this can break OSR
 	std::string disableFeatures = command_line->GetSwitchValue("disable-features");
@@ -69,6 +117,7 @@ void BrowserApp::OnBeforeCommandLineProcessing(const CefString &, CefRefPtr<CefC
 	command_line->AppendSwitch("disable-extensions");
 	command_line->AppendSwitch("hide-crash-restore-bubble");
 	command_line->AppendSwitch("do-not-de-elevate");
+	command_line->AppendSwitchWithValue("allow-browser-signin", "false");
 
 	command_line->AppendSwitchWithValue("autoplay-policy", "no-user-gesture-required");
 
