@@ -256,9 +256,9 @@ static void migrateToChromeProfileLayout(const std::filesystem::path &root, std:
 		if (persist)
 			persistent.push_back(line);
 	};
-	const std::string fallback = " - CEF will start with a fresh profile; the old data is still in " + root.string() + " and can be recovered manually";
+	const std::string fallback = " - CEF will start with a fresh profile; the old data is still in " + WindowsFunctions::PathToUtf8(root) + " and can be recovered manually";
 	auto fail = [&](const std::string &step, const fs::path &path, const std::error_code &ec) {
-		record("Profile migration failed at " + step + " (" + path.string() + "), " + describeError(ec) + fallback, true);
+		record("Profile migration failed at " + step + " (" + WindowsFunctions::PathToUtf8(path) + "), " + describeError(ec) + fallback, true);
 		appendMigrationLog(root, persistent);
 	};
 
@@ -377,10 +377,7 @@ bool SlBrowser::browserInit()
 
 	TCHAR moduleFileName[MAX_PATH]{};
 	GetModuleFileName(NULL, moduleFileName, MAX_PATH);
-	std::filesystem::path fsPath(moduleFileName);
-
-	std::string path = fsPath.remove_filename().string();
-	path += "sl-browser-page.exe";
+	const std::filesystem::path pagePath = std::filesystem::path(moduleFileName).parent_path() / L"sl-browser-page.exe";
 
 	CefMainArgs args;
 
@@ -406,24 +403,23 @@ bool SlBrowser::browserInit()
 	settings.persist_user_preferences = 1;
 #endif
 
-	char cache_path[MAX_PATH];
-	std::string cache_pathStdStr;
+	const std::filesystem::path roamingPath = WindowsFunctions::RoamingAppDataPath();
+	const std::filesystem::path cachePath = roamingPath.empty() ? std::filesystem::path{} : roamingPath / L"StreamlabsOBS_CEF_Cache";
 
-	if (SUCCEEDED(SHGetFolderPathA(NULL, CSIDL_APPDATA, NULL, 0, cache_path)))
+	if (!cachePath.empty())
 	{
-		cache_pathStdStr = std::string(cache_path) + "\\StreamlabsOBS_CEF_Cache";
-		CefString(&settings.cache_path) = cache_pathStdStr;
+		CefString(&settings.cache_path) = cachePath.wstring();
 #if CHROME_VERSION_BUILD > 6533
-		CefString(&settings.root_cache_path) = cache_pathStdStr;
+		CefString(&settings.root_cache_path) = cachePath.wstring();
 #endif
 	}
 
-	CefString(&settings.browser_subprocess_path) = path.c_str();
+	CefString(&settings.browser_subprocess_path) = pagePath.wstring();
 
-	if (!cache_pathStdStr.empty())
+	if (!cachePath.empty())
 	{
-		std::string logPathFile = cache_pathStdStr + "\\cef.log";
-		CefString(&settings.log_file) = logPathFile;
+		const std::filesystem::path logPathFile = cachePath / L"cef.log";
+		CefString(&settings.log_file) = logPathFile.wstring();
 		settings.log_severity = LOGSEVERITY_DEBUG;
 		CrashHandler::instance().addLogfilePath(logPathFile);
 	}
@@ -448,8 +444,8 @@ bool SlBrowser::browserInit()
 
 	std::vector<std::string> migrationLog;
 #if CHROME_VERSION_BUILD > 6533
-	if (!cache_pathStdStr.empty())
-		migrateToChromeProfileLayout(cache_pathStdStr, migrationLog);
+	if (!cachePath.empty())
+		migrateToChromeProfileLayout(cachePath, migrationLog);
 #endif
 
 	if (!CefInitialize(args, settings, m_app, nullptr))
