@@ -33,6 +33,10 @@ bool SlDualOutput::available() const
 {
 	return false;
 }
+bool SlDualOutput::collectionClearFailed() const
+{
+	return false;
+}
 struct obs_canvas *SlDualOutput::canvas() const
 {
 	return nullptr;
@@ -56,6 +60,14 @@ std::string SlDualOutput::activeSceneName() const
 std::vector<std::string> SlDualOutput::sceneNames() const
 {
 	return std::vector<std::string>();
+}
+SlDualSceneLinkResult SlDualOutput::setSceneLink(const std::string &, const std::string &)
+{
+	return SlDualSceneLinkResult::Unavailable;
+}
+std::vector<SlDualResolvedSceneLink> SlDualOutput::sceneLinks() const
+{
+	return std::vector<SlDualResolvedSceneLink>();
 }
 SlDualConfig SlDualOutput::config() const
 {
@@ -157,6 +169,11 @@ bool SlDualOutput::available() const
 	return m_controller && m_controller->canvas && m_controller->canvas->valid();
 }
 
+bool SlDualOutput::collectionClearFailed() const
+{
+	return m_controller && m_controller->collectionClearFailed;
+}
+
 struct obs_canvas *SlDualOutput::canvas() const
 {
 	return available() ? m_controller->canvas->canvasHandle() : nullptr;
@@ -189,6 +206,19 @@ std::string SlDualOutput::activeSceneName() const
 std::vector<std::string> SlDualOutput::sceneNames() const
 {
 	return available() ? m_controller->canvas->sceneNames() : std::vector<std::string>();
+}
+
+SlDualSceneLinkResult SlDualOutput::setSceneLink(const std::string &mainName, const std::string &verticalName)
+{
+	if (!available())
+		return SlDualSceneLinkResult::Unavailable;
+
+	return m_controller->setSceneLink(mainName, verticalName);
+}
+
+std::vector<SlDualResolvedSceneLink> SlDualOutput::sceneLinks() const
+{
+	return available() ? m_controller->resolvedSceneLinks() : std::vector<SlDualResolvedSceneLink>();
 }
 
 SlDualConfig SlDualOutput::config() const
