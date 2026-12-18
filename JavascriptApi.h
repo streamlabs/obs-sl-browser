@@ -379,9 +379,12 @@ public:
 			//	NOTE: Can be used to destroy scenes/transition/colletions, as they are types of sources. In the case of scenes or scene colletions, obs_sceneitem_remove/obs_sceneitem_release on sources belonging to it akin to OSN scene remove
 			{"obs_source_destroy", JS_OBS_SOURCE_DESTROY},
 
-			// .(@function(arg1), @service, @protocol, @server, @bool_use_auth, @username, @password, @key)
+			// .(@function(arg1), @service, @protocol, @server, @bool_use_auth, @username, @password, @key, @serviceName)
 			//	Revises stream settings with the provided params
 			//		'service' can be "rtmp_custom" : "rtmp_common"
+			//	Optional 'serviceName' is a services.json name ("Twitch"), used only with "rtmp_common"; 'server' may be "auto". An unrecognised name errors and keeps the previous service.
+			//		Example arg1 = { "type": "rtmp_common", "service": "Twitch", "server": "auto", "eb_config_url_present": true }
+			//		'eb_config_url_present' is true when the service advertises an Enhanced Broadcasting configuration url. Failure is { "error": "." }
 			{"obs_set_stream_settings", JS_SET_STREAMSETTINGS},
 
 			// .(@function(arg1))
@@ -625,11 +628,13 @@ public:
 			// .(@function(arg1))
 			//		Example arg1 = { "available": bool, "enabled": bool, "canvas": { "width": 1080, "height": 1920 },
 			//			"active_scene": ".", "scenes": [ "." ], "scene_links": [ ... as dualoutput_getSceneLinks ], "stream_state": "idle|starting|live|reconnecting|stopping",
-			//			"output_mode": "rtmp|enhanced_broadcasting", "eb_available": bool, "collection_clear_failed": bool }
+			//			"output_mode": "rtmp|enhanced_broadcasting", "eb_available": bool, "eb_profile_enabled": bool, "collection_clear_failed": bool }
 			//	'available' is false until the canvas is attached; everything else is still readable before then.
 			//	'collection_clear_failed' is a state, not an event: true while a scene collection change is known not to have completed and OBS kept saving disabled. The frontend should show a restart-OBS message while it is true and hide it when it is false.
 			//	'eb_available' reports whether the main stream is using OBS multitrack, without which
-			//		"enhanced_broadcasting" mode has nothing to attach to.
+			//		"enhanced_broadcasting" mode has nothing to attach to. It needs the profile flag and either a service
+			//		advertising a configuration url or an rtmp_custom service with a non-empty enabled config override.
+			//	'eb_profile_enabled' is the raw profile flag. It is read when OBS builds its outputs, so changing it takes effect after a restart or settings Apply.
 			{"dualoutput_getState", JS_DUALOUTPUT_GET_STATE},
 
 			// .(@function(arg1), @bool_enabled)
