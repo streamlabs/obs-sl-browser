@@ -49,6 +49,25 @@ CefRefPtr<CefAudioHandler> BrowserClient::GetAudioHandler()
 	return m_reroute_audio ? this : nullptr;
 }
 
+#if SL_HAS_LOOPBACK_PERMISSION
+CefRefPtr<CefPermissionHandler> BrowserClient::GetPermissionHandler()
+{
+	return this;
+}
+
+bool BrowserClient::OnShowPermissionPrompt(CefRefPtr<CefBrowser>, uint64_t, const CefString &, uint32_t requested_permissions, CefRefPtr<CefPermissionPromptCallback> callback)
+{
+	// Restore pre-LNA implicit localhost access; exact match so LAN is never granted with it.
+	if (requested_permissions == CEF_PERMISSION_TYPE_LOOPBACK_NETWORK)
+	{
+		callback->Continue(CEF_PERMISSION_RESULT_ACCEPT);
+		return true;
+	}
+
+	return false;
+}
+#endif
+
 #if CHROME_VERSION_BUILD >= 4638
 CefRefPtr<CefRequestHandler> BrowserClient::GetRequestHandler()
 {
