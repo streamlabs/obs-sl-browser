@@ -240,6 +240,14 @@ const GUARDED = [
 	 */
 	{ fn: "fs_remove", aims: "present", destroys: true, call: (cdp, p) => cdp.call("fs_remove", p, false, true) },
 	{ fn: "fs_move (source)", aims: "present", destroys: true, call: (cdp, p) => cdp.call("fs_move", p, P("moved-in")) },
+
+	// fs_deleteFiles reports a refused path inside {success, errors} rather than as an error.
+	{
+		fn: "fs_deleteFiles", aims: "present", destroys: true,
+		refused: (res) => Array.isArray(res.success) && !res.success.length && Array.isArray(res.errors) && res.errors.length > 0,
+		call: (cdp, p) => cdp.call("fs_deleteFiles", JSON.stringify([{ path: p }])),
+	},
+	{ fn: "fs_dropFolder", aims: "present", destroys: true, call: (cdp, p) => cdp.call("fs_dropFolder", p) },
 ];
 
 /* ---------------------------------------------------------------- fixture --- */
@@ -253,6 +261,9 @@ const ZIP_FILES = [
 // translation, so this carries a CRLF, a bare LF, the characters json escapes, and a
 // non-ASCII one whose utf-8 encoding is three bytes long.
 const EXACT = 'first\r\nsecond\n\ttab "quote" \\backslash\\ check ✓\r\n';
+
+// CJK on purpose: it is outside the ANSI code page of any non-CJK machine, so a narrow path fails.
+const UNICODE_FILE = "ünï-日本.txt";
 
 // Every character outside ascii is more than one utf-8 byte, which is the whole point: widening
 // the name a byte at a time produces a different name, and a launch that fails as file-not-found.
@@ -418,6 +429,27 @@ export default {
 			await r.step("fs_writeFile onto a directory is an error", async () =>
 				wantError("fs_writeFile", await cdp.call("fs_writeFile", P("a"), "x", false)));
 
+			/* ------------------------------------- non-ascii names in the api --- */
+
+			await r.step("fs_readFile opens a file with a non-ascii name", async () => {
+				writeFileSync(A(UNICODE_FILE), "unicode name contents");
+				const res = await cdp.call("fs_readFile", A(UNICODE_FILE));
+				const bad = diag("fs_readFile", res);
+				if (bad) return bad;
+				if (res.error) return res.error;
+				if (res.contents !== "unicode name contents") return `got ${short(res)}`;
+			});
+
+			await r.step("fs_queryDownloadsFolder lists a non-ascii name, with forward slashes", async () => {
+				const res = await cdp.call("fs_queryDownloadsFolder");
+				const bad = diag("fs_queryDownloadsFolder", res);
+				if (bad) return bad;
+				if (!Array.isArray(res)) return `got ${short(res)}`;
+
+				const want = A(UNICODE_FILE).replaceAll("\\", "/");
+				if (!res.includes(want)) return `${JSON.stringify(want)} is not among the ${res.length} entries`;
+			});
+
 			/* -------------------------------------------------------- fs_sha256 --- */
 
 			// The two published vectors, hardcoded on purpose: computing them here with node
@@ -566,6 +598,10 @@ export default {
 				if (!existsSync(A("fwd.txt"))) return `it did not land at ${A("fwd.txt")}`;
 			});
 
+			// Win32 stops at the NUL, so an unguarded resolver answers for the sandbox itself.
+			await r.step("a path with an embedded NUL is refused", async () =>
+				wantError("fs_exists", await cdp.call("fs_exists", `${SANDBOX}\u0000ignored`)));
+
 			// The file every "present" probe is aimed at. Written by node, outside the root, so
 			// that only the guard can be the reason a call fails to read or move it.
 			mkdirSync(OUTSIDE_DIR, { recursive: true });
@@ -576,6 +612,9 @@ export default {
 					const allowed = [];
 					const tried = [];
 
+					// An earlier row that was let through must not make every later one look lost.
+					writeFileSync(OUTSIDE_PRESENT, OUTSIDE_PRESENT_BODY);
+
 					for (const guard of GUARDED) {
 						if (guard.destroys && esc.sparesDestructive) continue;
 						tried.push(guard.fn);
@@ -583,7 +622,8 @@ export default {
 						const res = await guard.call(cdp, guard.aims === "present" ? esc.present : esc.absent);
 						const bad = diag(guard.fn, res);
 						if (bad) return bad;
-						if (!res.error) allowed.push(`${guard.fn} answered ${short(res)}`);
+						const refused = guard.refused ? guard.refused(res) : Boolean(res.error);
+						if (!refused) allowed.push(`${guard.fn} answered ${short(res)}`);
 					}
 
 					if (!tried.length) return "no probe ran";
@@ -1101,19 +1141,11 @@ export default {
 				if (typeof res.path !== "string") return `path came back as ${short(res)}`;
 				if (!res.path.endsWith(name)) return `path is ${JSON.stringify(res.path)}, expected it to end with ${JSON.stringify(name)}`;
 
-				/*
-				 * A file arrived, but not necessarily under that name.
-				 * WindowsFunctions::DownloadFile takes the destination as a narrow string and hands
-				 * it to std::ofstream, which reads it as the active ANSI code page - so a name with
-				 * anything outside that page is mangled on the way to disk. That is a separate
-				 * defect from the crash this step covers, in code this change does not touch, so
-				 * the assertion is that the download happened and the name is only reported.
-				 */
 				const landed = created.length === 1 ? readdirSync(created[0]) : [];
 				if (landed.length !== 1) {
 					return `expected one file in the download directory, found ${landed.length ? landed.join(", ") : "none"}`;
 				}
-				if (landed[0] !== name) r.info("download filename", `asked for ${name}, landed as ${landed[0]}`);
+				if (landed[0] !== name) return `asked for ${name}, landed as ${landed[0]}`;
 
 				const after = await cdp.call("sl_getVersionInfo");
 				if (diag("sl_getVersionInfo", after)) return "the plugin stopped answering after it";
@@ -1185,6 +1217,71 @@ export default {
 					const after = await cdp.call("sl_getVersionInfo");
 					if (diag("sl_getVersionInfo", after)) return `the plugin stopped answering after ${label}`;
 				}
+			});
+
+			/* ------------------------------- fs_deleteFiles and fs_dropFolder inside the folder --- */
+
+			await r.step("fs_deleteFiles deletes files inside the sandbox", async () => {
+				writeFileSync(A("del-a.txt"), "a");
+				writeFileSync(A("del-b.txt"), "b");
+				const res = await cdp.call("fs_deleteFiles", JSON.stringify([{ path: P("del-a.txt") }, { path: P("del-b.txt") }]));
+				const bad = diag("fs_deleteFiles", res);
+				if (bad) return bad;
+				if (res.success?.length !== 2 || res.errors?.length) return short(res);
+				if (existsSync(A("del-a.txt")) || existsSync(A("del-b.txt"))) return "a file is still there";
+			});
+
+			await r.step("fs_dropFolder removes a subfolder and what is in it", async () => {
+				mkdirSync(A("drop-me", "inner"), { recursive: true });
+				writeFileSync(A("drop-me", "inner", "leaf.txt"), "leaf");
+				writeFileSync(A("drop-sibling.txt"), "stay");
+				const res = await cdp.call("fs_dropFolder", P("drop-me"));
+				const bad = diag("fs_dropFolder", res);
+				if (bad) return bad;
+				if (res.error) return res.error;
+				if (existsSync(A("drop-me"))) return "the folder is still there";
+				if (!existsSync(A("drop-sibling.txt"))) return "it removed a file beside the folder";
+			});
+
+			/*
+			 * Aimed at the root itself, which is the real Streamlabs folder: a guard that has
+			 * regressed deletes it, sandbox included, so this runs after every step that needs one.
+			 * The canary tells a refusal from a delete that merely answered with an error.
+			 */
+			const ROOT_DELETE_STEP = "fs_dropFolder will not delete the folder it is confined to";
+			if (process.env.SLB_TEST_ALLOW_ROOT_DELETE !== "1") {
+				r.skip(ROOT_DELETE_STEP, `a regressed guard deletes ${ROOT}; set SLB_TEST_ALLOW_ROOT_DELETE=1 on a disposable profile`);
+			} else await r.step(ROOT_DELETE_STEP, async () => {
+				writeFileSync(A("canary.txt"), "canary");
+				for (const target of ["", ".", `${SANDBOX}\\..`, `${SANDBOX}\\..\\.`, "\u0000ignored"]) {
+					const res = await cdp.call("fs_dropFolder", target);
+					const bad = diag("fs_dropFolder", res);
+					if (bad) return bad;
+					if (!res.error) return `fs_dropFolder(${JSON.stringify(target)}) answered ${short(res)}`;
+					if (!existsSync(A("canary.txt"))) return `fs_dropFolder(${JSON.stringify(target)}) deleted the folder`;
+				}
+			});
+
+			// Last, because outside ascii the unfixed code can end the process.
+			const NON_ASCII = "ünï-日本";
+
+			await r.step("fs_deleteFiles deletes a file whose name is outside ascii", async () => {
+				writeFileSync(A(`${NON_ASCII}.txt`), "u");
+				const res = await cdp.call("fs_deleteFiles", JSON.stringify([{ path: P(`${NON_ASCII}.txt`) }]));
+				const bad = diag("fs_deleteFiles", res);
+				if (bad) return bad;
+				if (res.success?.length !== 1 || res.errors?.length) return short(res);
+				if (existsSync(A(`${NON_ASCII}.txt`))) return "the file is still there";
+			});
+
+			await r.step("fs_dropFolder removes a folder whose name is outside ascii", async () => {
+				mkdirSync(A(NON_ASCII), { recursive: true });
+				writeFileSync(A(NON_ASCII, "leaf.txt"), "u");
+				const res = await cdp.call("fs_dropFolder", P(NON_ASCII));
+				const bad = diag("fs_dropFolder", res);
+				if (bad) return bad;
+				if (res.error) return res.error;
+				if (existsSync(A(NON_ASCII))) return "the folder is still there";
 			});
 		} catch (e) {
 			r.fail("the suite ran to the end", String(e?.message || e).split("\n")[0]);
