@@ -136,10 +136,7 @@ static bool launch_browser_process(const std::wstring &process_path, const std::
 
 #if LIBOBS_API_VER >= MAKE_SEMANTIC_VERSION(32, 0, 4) && LIBOBS_API_MAJOR_VER <= 33
 // libobs frees the monitoring-dedup source before the audio thread drops its pointer (obsproject/obs-studio#14309).
-static void clear_monitoring_dedup_source(void *param)
-{
-	obs_source_audio_output_capture_device_changed(static_cast<obs_source_t *>(param), nullptr);
-}
+static void audio_task_barrier(void *) {}
 
 static void handle_source_destroy(void *, calldata_t *cd)
 {
@@ -147,7 +144,10 @@ static void handle_source_destroy(void *, calldata_t *cd)
 	if (!source || !(obs_source_get_output_flags(source) & OBS_SOURCE_DO_NOT_SELF_MONITOR) || !obs_get_audio())
 		return;
 
-	obs_queue_task(OBS_TASK_AUDIO, clear_monitoring_dedup_source, source, true);
+	// Barriers instead of signalling from the audio thread: 32.x runs audio tasks under task_mutex, so that would deadlock.
+	obs_queue_task(OBS_TASK_AUDIO, audio_task_barrier, nullptr, true);
+	obs_source_audio_output_capture_device_changed(source, nullptr);
+	obs_queue_task(OBS_TASK_AUDIO, audio_task_barrier, nullptr, true);
 }
 #endif
 

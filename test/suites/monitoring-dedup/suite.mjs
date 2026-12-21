@@ -3,7 +3,7 @@
  * monitored audio, both while it runs and while it closes with that source in the scene?
  *
  * libobs keeps an unreferenced pointer to that source and clears it from a task on the audio thread,
- * after the source has already been freed. The plugin drains that task before the free.
+ * after the source has already been freed. The plugin clears it itself and waits for the audio thread before the free.
  *
  * Judged by survival: OBS has to answer after every create/destroy, exit when asked to close, and
  * leave nothing in its crashes directory. The OBS log must also show the deduplication being applied.
@@ -142,7 +142,11 @@ export default {
 				const created = await ctx.cdp.call("obs_source_create_detached", "wasapi_output_capture", name, CAPTURE, "dedup");
 				if (typeof created?.uuid !== "string") return `create ${name}: ${JSON.stringify(created)}`;
 
-				await ctx.cdp.call("obs_source_destroy", name);
+				const destroyed = await ctx.cdp.call("obs_source_destroy", name);
+				if (destroyed?.error) return `destroy ${name}: ${destroyed.error}`;
+
+				const gone = await until(async () => !(await ctx.cdp.call("obs_query_all_sources")).some((s) => s.name === name), { timeoutMs: 10000, everyMs: 50 });
+				if (!gone) return `${name} still listed 10 s after destroy`;
 
 				if (i % 25 === 0 && alive(ctx.obs.pid) === false) return `OBS died at cycle ${i}`;
 			}
