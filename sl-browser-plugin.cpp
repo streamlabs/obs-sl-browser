@@ -134,6 +134,27 @@ static bool launch_browser_process(const std::wstring &process_path, const std::
 	return fallback("CreateProcessWithTokenW");
 }
 
+#if LIBOBS_API_VER >= MAKE_SEMANTIC_VERSION(32, 0, 4) && LIBOBS_API_MAJOR_VER <= 33
+// libobs frees the monitoring-dedup source before the audio thread drops its pointer (obsproject/obs-studio#14309).
+static std::atomic<obs_source_t *> g_monitoringDedupSource{nullptr};
+
+static void handle_deduplication_changed(void *, calldata_t *cd)
+{
+	g_monitoringDedupSource = static_cast<obs_source_t *>(calldata_ptr(cd, "source"));
+}
+
+static void handle_source_destroy(void *, calldata_t *cd)
+{
+	obs_source_t *source = static_cast<obs_source_t *>(calldata_ptr(cd, "source"));
+	if (!source || source != g_monitoringDedupSource.load())
+		return;
+
+	obs_source_audio_output_capture_device_changed(source, nullptr);
+	if (obs_get_audio())
+		obs_queue_task(OBS_TASK_AUDIO, [](void *) {}, nullptr, true);
+}
+#endif
+
 OBS_DECLARE_MODULE()
 MODULE_EXPORT const char *obs_module_description(void)
 {
@@ -146,6 +167,11 @@ bool obs_module_load(void)
 	blog(LOG_INFO, "%s module git sha is %s for OBS %s, revision %s", obs_module_description(), std::string(GITHUB_REVISION).c_str(), std::string(SL_OBS_VERSION).c_str(), std::string(SL_REVISION).c_str());
 #else
 	blog(LOG_INFO, "%s module is a debug build, version information unknown.", obs_module_description());
+#endif
+
+#if LIBOBS_API_VER >= MAKE_SEMANTIC_VERSION(32, 0, 4) && LIBOBS_API_MAJOR_VER <= 33
+	signal_handler_connect(obs_get_signal_handler(), "deduplication_changed", handle_deduplication_changed, nullptr);
+	signal_handler_connect(obs_get_signal_handler(), "source_destroy", handle_source_destroy, nullptr);
 #endif
 
 	PluginJsHandler::instance().loadFonts();
@@ -392,4 +418,9 @@ void obs_module_unload(void)
 	GrpcPlugin::instance().stop();
 	WebServer::instance().stop();
 	SlDualOutput::instance().shutdown();
+
+#if LIBOBS_API_VER >= MAKE_SEMANTIC_VERSION(32, 0, 4) && LIBOBS_API_MAJOR_VER <= 33
+	signal_handler_disconnect(obs_get_signal_handler(), "source_destroy", handle_source_destroy, nullptr);
+	signal_handler_disconnect(obs_get_signal_handler(), "deduplication_changed", handle_deduplication_changed, nullptr);
+#endif
 }
