@@ -147,7 +147,12 @@ export default {
 				if (i % 25 === 0 && alive(ctx.obs.pid) === false) return `OBS died at cycle ${i}`;
 			}
 
-			r.info("deduplication applied during the cycles", String(applied() - before));
+			const gained = applied() - before;
+			r.info("deduplication applied during the cycles", String(gained));
+			if (gained <= 0) return "no deduplication was applied during the cycles, so the stress test exercised nothing";
+			const registered = logText(configDir).split(/\r?\n/).filter((l) => /source DedupCap\d+ is also used/.test(l)).length;
+			if (registered === 0) return "no DedupCap source registered for deduplication";
+			r.info("DedupCap sources that registered", String(registered));
 			const ok = surviving("the cycles");
 			if (typeof ok === "string") return ok;
 			if (crashFiles(configDir).length) return `crashes: ${crashFiles(configDir).join(", ")}`;
