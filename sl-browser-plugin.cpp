@@ -134,6 +134,23 @@ static bool launch_browser_process(const std::wstring &process_path, const std::
 	return fallback("CreateProcessWithTokenW");
 }
 
+#if LIBOBS_API_VER >= MAKE_SEMANTIC_VERSION(32, 0, 4) && LIBOBS_API_MAJOR_VER <= 33
+// libobs frees the monitoring-dedup source before the audio thread drops its pointer (obsproject/obs-studio#14309).
+static void audio_task_barrier(void *) {}
+
+static void handle_source_destroy(void *, calldata_t *cd)
+{
+	obs_source_t *source = static_cast<obs_source_t *>(calldata_ptr(cd, "source"));
+	if (!source || !(obs_source_get_output_flags(source) & OBS_SOURCE_DO_NOT_SELF_MONITOR) || !obs_get_audio())
+		return;
+
+	// Barriers instead of signalling from the audio thread: 32.x runs audio tasks under task_mutex, so that would deadlock.
+	obs_queue_task(OBS_TASK_AUDIO, audio_task_barrier, nullptr, true);
+	obs_source_audio_output_capture_device_changed(source, nullptr);
+	obs_queue_task(OBS_TASK_AUDIO, audio_task_barrier, nullptr, true);
+}
+#endif
+
 OBS_DECLARE_MODULE()
 MODULE_EXPORT const char *obs_module_description(void)
 {
@@ -146,6 +163,10 @@ bool obs_module_load(void)
 	blog(LOG_INFO, "%s module git sha is %s for OBS %s, revision %s", obs_module_description(), std::string(GITHUB_REVISION).c_str(), std::string(SL_OBS_VERSION).c_str(), std::string(SL_REVISION).c_str());
 #else
 	blog(LOG_INFO, "%s module is a debug build, version information unknown.", obs_module_description());
+#endif
+
+#if LIBOBS_API_VER >= MAKE_SEMANTIC_VERSION(32, 0, 4) && LIBOBS_API_MAJOR_VER <= 33
+	signal_handler_connect(obs_get_signal_handler(), "source_destroy", handle_source_destroy, nullptr);
 #endif
 
 	PluginJsHandler::instance().loadFonts();
@@ -393,4 +414,8 @@ void obs_module_unload(void)
 	GrpcPlugin::instance().stop();
 	WebServer::instance().stop();
 	SlDualOutput::instance().shutdown();
+
+#if LIBOBS_API_VER >= MAKE_SEMANTIC_VERSION(32, 0, 4) && LIBOBS_API_MAJOR_VER <= 33
+	signal_handler_disconnect(obs_get_signal_handler(), "source_destroy", handle_source_destroy, nullptr);
+#endif
 }
