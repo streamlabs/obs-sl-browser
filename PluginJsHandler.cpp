@@ -4455,15 +4455,21 @@ void PluginJsHandler::onWmClose()
 
 	// Destroy CEF widgets before OBS gets to CefShutdown()
 	QMainWindow *mainWindow = (QMainWindow *)obs_frontend_get_main_window();
-	QList<QDockWidget *> docks = mainWindow->findChildren<QDockWidget *>();
-	for (auto *dock : docks)
-	{
-		if (dock->property("isSlabs").isValid())
-		{
-			delete dock->widget();
-			dock->setWidget(nullptr);
-		}
-	}
+
+	QMetaObject::invokeMethod(
+		mainWindow,
+		[mainWindow]() {
+			QList<QDockWidget *> docks = mainWindow->findChildren<QDockWidget *>();
+			for (auto *dock : docks)
+			{
+				if (dock->property("isSlabs").isValid())
+				{
+					delete dock->widget();
+					dock->setWidget(nullptr);
+				}
+			}
+		},
+		Qt::BlockingQueuedConnection);
 }
 
 void PluginJsHandler::saveSlabsBrowserDocks()
