@@ -1,0 +1,24 @@
+{
+  "name": "MonitoringDedup",
+  "current_scene": "Scene",
+  "current_program_scene": "Scene",
+  "scene_order": [{ "name": "Scene" }],
+  "sources": [
+    {
+      "id": "scene",
+      "versioned_id": "scene",
+      "name": "Scene",
+      "settings": { "custom_size": false, "id_counter": 0, "items": [] },
+      "enabled": true,
+      "muted": false,
+      "volume": 1.0,
+      "flags": 0,
+      "mixers": 0,
+      "sync": 0,
+      "monitoring_type": 0,
+      "balance": 0.5,
+      "hotkeys": {},
+      "private_settings": {}
+    }
+  ]
+}

@@ -6,8 +6,6 @@ on:
 env:
   SL_OBS_VERSION: ${{ github.ref_name }}
   GRPC_VERSION: v1.58.0
-  AWS_SYMB_ACCESS_KEY_ID: ${{secrets.AWS_SYMB_ACCESS_KEY_ID}}
-  AWS_SYMB_SECRET_ACCESS_KEY: ${{secrets.AWS_SYMB_SECRET_ACCESS_KEY}}
   AWS_RELEASE_ACCESS_KEY_ID: ${{secrets.AWS_RELEASE_ACCESS_KEY_ID}}
   AWS_RELEASE_SECRET_ACCESS_KEY: ${{secrets.AWS_RELEASE_SECRET_ACCESS_KEY}}
   RELEASE_BUCKET: "slobs-cdn.streamlabs.com/obsplugin/intermediary_packages/"
@@ -41,6 +39,38 @@ jobs:
         with:
           name: unsigned_dir
           path: ${{ github.workspace }}/unsigned_dir
+
+      - name: Upload Symbols Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: plugin_symbols
+          path: ${{ github.workspace }}/symbols_dir
+
+  obs_symbols:
+    name: OBS Symbols
+    uses: ./.github/workflows/obs_symbols.yml
+    secrets: inherit
+
+  plugin_symbols:
+    name: Plugin Symbols
+    runs-on: windows-2022
+    needs: [win64]
+    env:
+      AWS_SYMB_ACCESS_KEY_ID: ${{ secrets.AWS_SYMB_ACCESS_KEY_ID }}
+      AWS_SYMB_SECRET_ACCESS_KEY: ${{ secrets.AWS_SYMB_SECRET_ACCESS_KEY }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Symbols Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: plugin_symbols
+          path: ${{ runner.temp }}/plugin_symbols
+
+      - name: Upload plugin symbols
+        shell: powershell
+        run: ./CI/plugin_symbols.ps1 -SymbolsDir "${{ runner.temp }}/plugin_symbols" -SourceDir "${{ github.workspace }}" -Revision "${{ github.sha }}"
 
   sign_binaries:
     name: Sign Binaries
