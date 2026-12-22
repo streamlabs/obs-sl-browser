@@ -24,6 +24,7 @@ class SlDualScenesDock;
 class SlDualSourcesDock;
 class SlDualTransitionsDock;
 class QDockWidget;
+class QSignalMapper;
 enum class SlDualStreamState;
 
 struct SlDualMainSceneLinkInfo
@@ -57,16 +58,13 @@ public: // actions, UI thread (dock / editor / settings dialog)
 	// answers "is it carrying data", where every caller here means "is it in use".
 	bool streamBusy() const;
 
-	// The same question for OBS's own stream, and deliberately not obs_frontend_streaming_active()
-	// on its own: that flag is set from the stream output's start signal, so it is false for the
-	// whole connect window - and OBS reads MultitrackExtraCanvas while preparing the stream, before
-	// it flips. Guarding on it alone lets a mode change land after the canvas has been claimed.
-	//
-	// Known and not closable from here: STREAMING_STARTING is itself emitted after
-	// SetupMultitrackVideo has read the profile value, and the frontend enum offers nothing
-	// earlier, so a few milliseconds either side of that read stay uncovered. Closing it properly
-	// would mean latching the claim for the whole attempt rather than guarding the setters.
+	// The same question for OBS's own stream: preparing, starting or live. obs_frontend_streaming_active()
+	// alone is false until the output's start signal, after OBS has already read MultitrackExtraCanvas.
 	bool mainStreamBusy() const;
+
+	// UI thread. Both re-read OBS's output handler identity, which only changes when OBS rebuilds its outputs.
+	SlDualEbState ebState();
+	void refreshEbMirror();
 
 	// The canvas cannot be resized while our output or, in enhanced_broadcasting mode, the main stream is encoding it.
 	bool canvasSizeLocked() const;
@@ -137,6 +135,16 @@ private: // event details
 
 	// Tells the facade's callback when availability or its error changed since the last call, so repeated settle points stay quiet.
 	void publishAvailability(const std::string &error = {});
+
+private: // main stream attempt
+	// OBSBasic's StreamingPreparing / StreamingStopped(bool) are Qt signals the frontend API does not expose.
+	void connectMainStreamSignals();
+	void disconnectMainStreamSignals();
+	void onMainStreamPreparing();
+	void onMainStreamStopped();
+
+	// At STREAMING_STARTING: which route OBS took and whether it carries our canvas.
+	void recordMainStreamRoute();
 
 private: // scene links
 	// Deferred and deduped on the on-air main scene: SCENE_CHANGED fires for every transition stop, and for forced
@@ -231,6 +239,21 @@ private:
 	bool m_mainStreamStarting = false;
 	bool m_publishedAvailable = false;
 	std::string m_publishedError;
+	// Set from StreamingPreparing, which fires before OBS reads the canvas claim and the GoLive request goes out.
+	bool m_mainStreamPreparing = false;
+	enum class MainRoute
+	{
+		None,
+		Multitrack,
+		Single
+	};
+	MainRoute m_mainRoute = MainRoute::None;
+	bool m_verticalInMainStream = false;
+	std::unique_ptr<QSignalMapper> m_preparingSignal;
+	std::unique_ptr<QSignalMapper> m_stoppedSignal;
+	// The recording output stands in for OBS's output handler: only a rebuild replaces it.
+	obs_weak_output_t *m_ebHandler = nullptr;
+	bool m_ebWillAttempt = false;
 	std::string m_lastOnAirUuid;
 	// Private studio-mode copy UUID -> public scene UUID, so a renamed original still resolves.
 	mutable std::unordered_map<std::string, std::string> m_privateScenePublicUuid;
