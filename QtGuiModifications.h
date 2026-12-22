@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -32,7 +33,6 @@ private:
 	void init();
 	void onStartStreamingRequest();
 	void copyStylesOfObsButton();
-	void workerThread();
 
 	QPushButton *m_obs_streamButton = nullptr;
 	QPushButton *m_sl_streamButton = nullptr;
@@ -40,8 +40,7 @@ private:
 	size_t m_streamingHotkeyId = 0;
 	std::string m_jsToCallOnStreamClick = "";
 	std::recursive_mutex m_mutex;
-	std::thread m_workerThread;
 	std::string m_streamKeyCache;
 
-	bool m_closing = false;
+	std::atomic<bool> m_closing = false;
 };

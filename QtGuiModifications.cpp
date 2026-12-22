@@ -21,6 +21,7 @@
 #include <QPushButton>
 #include <QVBoxLayout>
 #include <QObject>
+#include <QTimer>
 
 #include "QtPostTask.h"
 
@@ -121,10 +122,18 @@ void QtGuiModifications::init()
 	obs_hotkey_enable_callback_rerouting(true);
 
 	/**
-	* Start async thread
+	* Mirror the OBS stream button
 	*/
 
-	m_workerThread = std::thread(&QtGuiModifications::workerThread, this);
+	if (m_sl_streamButton && m_obs_streamButton)
+	{
+		auto *styleTimer = new QTimer(m_sl_streamButton);
+		QObject::connect(styleTimer, &QTimer::timeout, m_obs_streamButton, []() {
+			if (!QtGuiModifications::instance().m_closing)
+				QtGuiModifications::instance().copyStylesOfObsButton();
+		});
+		styleTimer->start(100);
+	}
 }
 
 void QtGuiModifications::outsideInvokeClickStreamButton()
@@ -195,26 +204,4 @@ void QtGuiModifications::copyStylesOfObsButton()
 void QtGuiModifications::stop()
 {
 	m_closing = true;
-
-	if (m_workerThread.joinable())
-		m_workerThread.join();
-}
-
-void QtGuiModifications::workerThread()
-{
-	while (!m_closing)
-	{
-		QMainWindow *mainWindow = (QMainWindow *)obs_frontend_get_main_window();
-
-		// This code is executed in the context of the QMainWindow's thread.
-		QMetaObject::invokeMethod(
-			mainWindow,
-			[mainWindow]() {
-				QtGuiModifications::instance().copyStylesOfObsButton();
-			},
-			Qt::BlockingQueuedConnection);
-
-		// Tick every 100ms, cheap and will look responsive
-		::Sleep(100);
-	}
 }
