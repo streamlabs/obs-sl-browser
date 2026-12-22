@@ -143,32 +143,13 @@ foreach ($file in $requiredFiles) {
 cd ..\
 $currentDirFullPath = (Get-Location).Path
 
-# Clone symbols store scripts
-Write-Output "-- Symbols"
-git clone --recursive --branch "no-http-source" https://github.com/streamlabs/symsrv-scripts.git
-
-# Run symbols (re-try for 5 minutes)
-cd symsrv-scripts
-$startTime = Get-Date
-$maxDuration = New-TimeSpan -Minutes 5
-
-# Last error code initialized to a non-zero value
-$lastExitCode = 1
-
-while ((Get-Date) - $startTime -lt $maxDuration -and $lastExitCode -ne 0) {
-    .\main.ps1 -localSourceDir "${currentDirFullPath}\${revision}\build_x64\plugins\obs-sl-browser\RelWithDebInfo"
-
-    # Update the last exit code
-    $lastExitCode = $LastExitCode
-
-    # Add a delay between retries
-    Start-Sleep -Seconds 10
+# Symbols are uploaded by a separate job (CI/plugin_symbols.ps1) from this folder
+$symbolsPath = Join-Path $github_workspace "symbols_dir"
+if (Test-Path $symbolsPath) {
+    Remove-Item $symbolsPath -Recurse -Force
 }
-
-# Check if the last exit code is non-zero and throw the error
-if ($lastExitCode -ne 0) {
-    throw "Symbol processing script exited with error code $lastExitCode"
-}
+New-Item -ItemType Directory -Path $symbolsPath | Out-Null
+Get-ChildItem -LiteralPath $buildOutputDir -File | Where-Object { $_.Extension -in @('.pdb', '.exe', '.dll') } | Copy-Item -Destination $symbolsPath
 
 # Copy the built artifacts to the workspace for upload
 $artifactPath = Join-Path $github_workspace "unsigned_dir"
