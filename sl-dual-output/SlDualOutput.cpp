@@ -25,7 +25,10 @@ SlDualEbDecision slDualEbDecision()
 	if (!service)
 		return decision;
 
-	const char *overrideText = config_get_string(profile, "Stream1", "MultitrackVideoConfigOverride");
+	// OBS stores the override as a {"text": ...} wrapper
+	const char *overrideJson = config_get_string(profile, "Stream1", "MultitrackVideoConfigOverride");
+	OBSDataAutoRelease overrideData = obs_data_create_from_json(overrideJson ? overrideJson : "");
+	const char *overrideText = overrideData ? obs_data_get_string(overrideData, "text") : "";
 	const bool configOverride = config_get_bool(profile, "Stream1", "MultitrackVideoConfigOverrideEnabled") && overrideText && *overrideText;
 
 	const char *serviceId = obs_service_get_id(service);

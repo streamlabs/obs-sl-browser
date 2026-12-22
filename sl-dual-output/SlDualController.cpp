@@ -445,6 +445,10 @@ void SlDualController::onMainStreamPreparing()
 // Also the only notice of a start that failed after STREAMING_STARTING: no STREAMING_STOPPED follows it.
 void SlDualController::onMainStreamStopped()
 {
+	// A delayed stream emits StreamingStopped(true) when it starts draining; the output stops later and emits it again.
+	if (obs_frontend_streaming_active())
+		return;
+
 	m_mainStreamPreparing = false;
 	m_mainStreamStarting = false;
 	m_mainRoute = MainRoute::None;

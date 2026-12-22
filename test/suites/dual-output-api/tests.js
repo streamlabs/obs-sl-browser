@@ -1059,9 +1059,11 @@
     return poll();
   }
 
-  // A service name means rtmp_common, none means rtmp_custom
+  // A service name means rtmp_common, none means rtmp_custom. Legacy obs_set_stream_settings stored
+  // the type id in "service", so those values are types, not names.
   function restoreService(restore, b) {
-    if (b.service) return restore("stream service", call("obs_set_stream_settings", "rtmp_common", b.protocol, b.server, b.use_auth, b.username, b.password, b.key, b.service));
+    if (b.service === "rtmp_custom") return restore("stream service", call("obs_set_stream_settings", "rtmp_custom", b.protocol, b.server, b.use_auth, b.username, b.password, b.key));
+    if (b.service && b.service !== "rtmp_common") return restore("stream service", call("obs_set_stream_settings", "rtmp_common", b.protocol, b.server, b.use_auth, b.username, b.password, b.key, b.service));
     return restore("stream service", call("obs_set_stream_settings", b.server ? "rtmp_custom" : "rtmp_common", b.protocol, b.server, b.use_auth, b.username, b.password, b.key));
   }
 

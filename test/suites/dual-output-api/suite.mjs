@@ -179,12 +179,18 @@ export default {
 		const holdOpen = () =>
 			new Promise((resolve) => {
 				const sockets = new Set();
+				let hungUp = false;
 				const server = createServer((socket) => {
+					// OBS connects asynchronously, so a connect can arrive after hangUp()
+					if (hungUp) return socket.destroy();
 					sockets.add(socket);
 					socket.on("error", () => {});
 					socket.on("close", () => sockets.delete(socket));
 				});
-				const hangUp = () => sockets.forEach((s) => s.destroy());
+				const hangUp = () => {
+					hungUp = true;
+					sockets.forEach((s) => s.destroy());
+				};
 				server.listen(0, "127.0.0.1", () => resolve({ port: server.address().port, hangUp, close: () => { hangUp(); server.close(); } }));
 			});
 
@@ -284,6 +290,12 @@ export default {
 
 				if (modeName === "enhanced_broadcasting" && !/fell back to a single track/.test(obsLog())) return "the OBS log has no fallback warning";
 			} finally {
+				if (started) {
+					// An early return leaves the question open, and declining it raises an error dialog with the same title
+					for (let i = 0; i < 3 && closeWindow(ctx.workDir, question, ctx.obs.pid); i++) {
+						await until(() => windowTitles(ctx.workDir, ctx.obs.pid).includes(question), { timeoutMs: 1500, everyMs: 250 });
+					}
+				}
 				hold.hangUp();
 				if (started) {
 					idle = await until(async () => (await stateOf()).main_stream === "idle", { timeoutMs: 20000, everyMs: 200 });
@@ -331,7 +343,7 @@ export default {
 			expectEb(TWITCH, { available: false, enabled: false, willAttempt: false, needsRebuild: false }));
 
 		let restarted = await r.step("OBS restarts with Enhanced Broadcasting on, the Twitch service and the config override off", () =>
-			restartWithKeys({ EnableMultitrackVideo: "true", MultitrackVideoConfigOverrideEnabled: "false", MultitrackVideoConfigOverride: "{}" }));
+			restartWithKeys({ EnableMultitrackVideo: "true", MultitrackVideoConfigOverrideEnabled: "false", MultitrackVideoConfigOverride: '{"text":""}' }));
 
 		if (restarted.status === "pass") {
 			await r.step("a handler built with the flag on and Twitch will attempt Enhanced Broadcasting", () =>
@@ -342,14 +354,14 @@ export default {
 			await r.step("the fallback question holds the main stream in preparing and refuses mode and settings changes", () => fallbackStart("rtmp"));
 
 			restarted = await r.step("OBS restarts for a second fallback", () =>
-				restartWithKeys({ EnableMultitrackVideo: "true", MultitrackVideoConfigOverrideEnabled: "false", MultitrackVideoConfigOverride: "{}" }));
+				restartWithKeys({ EnableMultitrackVideo: "true", MultitrackVideoConfigOverrideEnabled: "false", MultitrackVideoConfigOverride: '{"text":""}' }));
 
 			if (restarted.status === "pass") {
 				await r.step("answering Yes to the fallback question reports a single track, and warns in enhanced_broadcasting mode", () => fallbackStart("enhanced_broadcasting"));
 			}
 
 			restarted = await r.step("OBS restarts with the flag on and a service that has no configuration url", () =>
-				restartWithKeys({ EnableMultitrackVideo: "true", MultitrackVideoConfigOverrideEnabled: "false", MultitrackVideoConfigOverride: "{}" }, URLLESS_SERVICE));
+				restartWithKeys({ EnableMultitrackVideo: "true", MultitrackVideoConfigOverrideEnabled: "false", MultitrackVideoConfigOverride: '{"text":""}' }, URLLESS_SERVICE));
 
 			if (restarted.status === "pass") {
 				await r.step("a handler built without multitrack stays unbuilt, and switching to Twitch needs a rebuild", async () => {
