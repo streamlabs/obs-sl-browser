@@ -4,7 +4,10 @@ param(
     [string]$ObsVersion,
 
     # Download and extract only; skip the store lookup, symsrv-scripts and the upload
-    [switch]$DryRun
+    [switch]$DryRun,
+
+    # With -DryRun, also clone the OBS sources into the work dir to show the computed submodule mapping
+    [switch]$DryRunClone
 )
 
 $ErrorActionPreference = 'Stop'
@@ -64,6 +67,27 @@ function Save-ObsAsset {
     } | Out-Null
 }
 
+# Builds the main.ps1 -subModules value. Without it every source under an OBS submodule is attributed to
+# obsproject/obs-studio, which yields 404 source links. The indexer takes the first matching folder, so
+# nested submodules must come before their parents.
+function Get-SubModulesArg {
+    param([string]$Root)
+
+    $lines = git -C $Root submodule foreach --recursive --quiet 'echo "$displaypath|$(git config --get remote.origin.url)|$sha1"'
+    if ($LASTEXITCODE -ne 0) { throw "git submodule foreach exited with code $LASTEXITCODE" }
+
+    $entries = foreach ($line in $lines) {
+        $path, $url, $sha = $line.Trim() -split '\|'
+        if ($url -match '^(?:https?://(?:[^/@]+@)?github\.com/|git@github\.com:|ssh://git@github\.com/)([^/]+)/([^/]+?)(?:\.git)?/?$') {
+            [pscustomobject]@{ Path = $path; Entry = "$path,$($Matches[1]),$($Matches[2]),$sha" }
+        }
+        else {
+            Write-Warning "Skipping submodule $path with non-GitHub remote '$url'; its sources stay unindexed"
+        }
+    }
+    ($entries | Sort-Object { $_.Path.Length } -Descending | ForEach-Object { $_.Entry }) -join ';'
+}
+
 # Skip all the work when an earlier run already uploaded this OBS version. symsrv-scripts writes this
 # manifest only after every symbol file has been copied to the bucket.
 # The manifest is public-read and the bucket denies ListBucket, so a missing key answers 403, not 404.
@@ -119,6 +143,12 @@ try {
     )
 
     if ($DryRun) {
+        if ($DryRunClone) {
+            $dryRoot = Join-Path $workDir 'obs-src'
+            git clone --depth 1 --branch $ObsVersion --recurse-submodules --shallow-submodules https://github.com/obsproject/obs-studio.git $dryRoot
+            if ($LASTEXITCODE -ne 0) { throw "git clone exited with code $LASTEXITCODE" }
+            Write-Output "DryRun: -subModules $(Get-SubModulesArg -Root $dryRoot)"
+        }
         Write-Output "DryRun: would run: git $($cloneArgs -join ' ')"
         Write-Output "DryRun: would clone symsrv-scripts $symsrvTag and run: powershell.exe $($mainArgs -join ' ')"
         Write-Output "PDBs: $((Get-ChildItem -LiteralPath $pdbDir -Recurse -Filter *.pdb -File | Measure-Object).Count), PEs: $((Get-ChildItem -LiteralPath $binDir -Recurse -File | Where-Object { $_.Extension -in '.exe', '.dll', '.node' } | Measure-Object).Count)"
@@ -134,6 +164,8 @@ try {
         git @cloneArgs
         if ($LASTEXITCODE -ne 0) { throw "git clone exited with code $LASTEXITCODE" }
     } | Out-Null
+    $subModulesArg = Get-SubModulesArg -Root $sourceRoot
+    if ($subModulesArg) { $mainArgs += @('-subModules', $subModulesArg) }
     Invoke-WithRetry -Description 'Clone of symsrv-scripts' -Action {
         if (Test-Path -LiteralPath $symsrvDir) { Remove-Item -LiteralPath $symsrvDir -Recurse -Force }
         git clone --depth 1 --branch $symsrvTag https://github.com/streamlabs/symsrv-scripts.git $symsrvDir
