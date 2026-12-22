@@ -73,11 +73,12 @@ function Save-ObsAsset {
 function Get-SubModulesArg {
     param([string]$Root)
 
-    $lines = git -C $Root submodule foreach --recursive --quiet 'echo "$displaypath|$(git config --get remote.origin.url)|$sha1"'
+    # No embedded double quotes: Windows PowerShell 5.1 splits them when calling native commands
+    $lines = git -C $Root submodule foreach --recursive --quiet 'echo $displaypath,$(git config --get remote.origin.url),$sha1'
     if ($LASTEXITCODE -ne 0) { throw "git submodule foreach exited with code $LASTEXITCODE" }
 
     $entries = foreach ($line in $lines) {
-        $path, $url, $sha = $line.Trim() -split '\|'
+        $path, $url, $sha = $line.Trim() -split ','
         if ($url -match '^(?:https?://(?:[^/@]+@)?github\.com/|git@github\.com:|ssh://git@github\.com/)([^/]+)/([^/]+?)(?:\.git)?/?$') {
             [pscustomobject]@{ Path = $path; Entry = "$path,$($Matches[1]),$($Matches[2]),$sha" }
         }
