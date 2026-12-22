@@ -446,8 +446,18 @@ void SlDualController::onMainStreamPreparing()
 void SlDualController::onMainStreamStopped()
 {
 	// A delayed stream emits StreamingStopped(true) when it starts draining; the output stops later and emits it again.
+	// The frontend flag is set only on the real start, so a stop during the initial delay needs the output itself.
 	if (obs_frontend_streaming_active())
 		return;
+
+	if (obs_output_t *streaming = obs_frontend_get_streaming_output())
+	{
+		const bool draining = obs_output_active(streaming);
+		obs_output_release(streaming);
+
+		if (draining)
+			return;
+	}
 
 	m_mainStreamPreparing = false;
 	m_mainStreamStarting = false;

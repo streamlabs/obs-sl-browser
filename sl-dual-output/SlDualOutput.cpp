@@ -60,6 +60,35 @@ SlDualEbDecision slDualEbDecision()
 class SlDualController
 {};
 
+// The stub has no controller, so the output handler mirror lives here: a service swap after the handler was built leaves it stale.
+static obs_weak_output_t *s_ebHandler = nullptr;
+static bool s_ebWillAttempt = false;
+
+static void stubRefreshEbMirror()
+{
+	obs_output_t *handlerOutput = obs_frontend_get_recording_output();
+
+	if (!handlerOutput)
+		return;
+
+	if (!s_ebHandler || !obs_weak_output_references_output(s_ebHandler, handlerOutput))
+	{
+		if (s_ebHandler)
+			obs_weak_output_release(s_ebHandler);
+
+		s_ebHandler = obs_output_get_weak_output(handlerOutput);
+		s_ebWillAttempt = slDualEbDecision().willBuild;
+	}
+
+	obs_output_release(handlerOutput);
+}
+
+static void stubFrontendEvent(enum obs_frontend_event event, void *)
+{
+	if (event == OBS_FRONTEND_EVENT_PROFILE_CHANGED || event == OBS_FRONTEND_EVENT_FINISHED_LOADING)
+		stubRefreshEbMirror();
+}
+
 SlDualOutput::SlDualOutput() = default;
 SlDualOutput::~SlDualOutput() = default;
 
@@ -72,9 +101,19 @@ SlDualOutput &SlDualOutput::instance()
 void SlDualOutput::initialize()
 {
 	blog(LOG_INFO, SL_DUAL_LOG_PREFIX "built against OBS %s, below the canvas API floor; dual output is disabled", SL_DUAL_OBS_VERSION_RAW);
+	obs_frontend_add_event_callback(stubFrontendEvent, nullptr);
+	stubRefreshEbMirror();
 }
 
-void SlDualOutput::shutdown() {}
+void SlDualOutput::shutdown()
+{
+	obs_frontend_remove_event_callback(stubFrontendEvent, nullptr);
+
+	if (s_ebHandler)
+		obs_weak_output_release(s_ebHandler);
+
+	s_ebHandler = nullptr;
+}
 
 bool SlDualOutput::available() const
 {
@@ -142,13 +181,18 @@ bool SlDualOutput::mainStreamBusy() const
 }
 SlDualEbState SlDualOutput::ebState()
 {
-	// No output handler mirror here, so the decision is as of now and a rebuild is never reported.
+	stubRefreshEbMirror();
+
 	SlDualEbState state;
-	state.willAttempt = slDualEbDecision().willBuild;
+	state.willAttempt = s_ebWillAttempt;
+	state.needsRebuild = slDualEbDecision().willBuild != s_ebWillAttempt;
 	state.mainStream = "unknown";
 	return state;
 }
-void SlDualOutput::refreshEbMirror() {}
+void SlDualOutput::refreshEbMirror()
+{
+	stubRefreshEbMirror();
+}
 bool SlDualOutput::startStream()
 {
 	return false;

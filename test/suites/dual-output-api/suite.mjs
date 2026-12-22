@@ -175,6 +175,16 @@ export default {
 			return path ? readFileSync(path, "utf8") : "";
 		};
 
+		// OBS version from the log header; the multitrack rules changed in 32.0.0 and 32.0.1 (see slDualEbDecision)
+		const found = /\bOBS (\d+)\.(\d+)\.(\d+)/.exec(obsLog());
+		const [major, minor, patch] = found ? found.slice(1).map(Number) : [0, 0, 0];
+		const atLeast = (maj, min, pat) => major > maj || (major === maj && (minor > min || (minor === min && patch >= pat)));
+		// Whether OBS builds its multitrack handler with the profile flag on; `hasUrl` is the service's multitrack configuration url
+		const handlerBuilt = ({ hasUrl, isCustom }) => !atLeast(32, 0, 0) || (atLeast(32, 0, 1) ? hasUrl || isCustom : hasUrl);
+		// An rtmp_custom override is served only from 32.0.1; other services need a configuration url
+		const SERVICES = { twitch: { hasUrl: true, isCustom: false }, custom: { hasUrl: false, isCustom: true }, urlless: { hasUrl: false, isCustom: false } };
+		const customServed = atLeast(32, 0, 1);
+
 		// A listener that accepts and never answers keeps an rtmp connect pending until hangUp()
 		const holdOpen = () =>
 			new Promise((resolve) => {
@@ -320,7 +330,7 @@ export default {
 					if (service) writeFileSync(servicePath, service, "utf8");
 				},
 			});
-			await until(async () => (await stateOf())?.available === true, { timeoutMs: 30000, everyMs: 250 });
+			if (!(await until(async () => (await stateOf())?.available === true, { timeoutMs: 30000, everyMs: 250 }))) return "the vertical canvas did not attach within 30 s of the restart";
 		};
 
 		// `req` null reads the state as the restart left it
@@ -348,8 +358,8 @@ export default {
 		if (restarted.status === "pass") {
 			await r.step("a handler built with the flag on and Twitch will attempt Enhanced Broadcasting", () =>
 				expectEb(null, { available: true, enabled: true, willAttempt: true, needsRebuild: false }));
-			await r.step("rtmp_custom without an enabled override keeps will_attempt but is not eb_available", () =>
-				expectEb(CUSTOM, { available: false, enabled: true, willAttempt: true, needsRebuild: false }));
+			await r.step("rtmp_custom without an enabled override is not eb_available, and needs a rebuild where OBS would not build it", () =>
+				expectEb(CUSTOM, { available: false, enabled: true, willAttempt: true, needsRebuild: !handlerBuilt(SERVICES.custom) }));
 
 			await r.step("the fallback question holds the main stream in preparing and refuses mode and settings changes", () => fallbackStart("rtmp"));
 
@@ -364,10 +374,11 @@ export default {
 				restartWithKeys({ EnableMultitrackVideo: "true", MultitrackVideoConfigOverrideEnabled: "false", MultitrackVideoConfigOverride: '{"text":""}' }, URLLESS_SERVICE));
 
 			if (restarted.status === "pass") {
-				await r.step("a handler built without multitrack stays unbuilt, and switching to Twitch needs a rebuild", async () => {
-					const before = await expectEb(null, { available: false, enabled: true, willAttempt: false, needsRebuild: false });
+				await r.step("a handler built for a service without a configuration url keeps that decision, and switching to Twitch follows the OBS rules", async () => {
+					const built = handlerBuilt(SERVICES.urlless);
+					const before = await expectEb(null, { available: false, enabled: true, willAttempt: built, needsRebuild: false });
 					if (before) return before;
-					return expectEb(TWITCH, { available: false, enabled: true, willAttempt: false, needsRebuild: true });
+					return expectEb(TWITCH, { available: built, enabled: true, willAttempt: built, needsRebuild: !built });
 				});
 			}
 		}
@@ -381,7 +392,7 @@ export default {
 					else writeFileSync(servicePath, serviceFile, "utf8");
 				},
 			});
-			await until(async () => (await stateOf())?.available === true, { timeoutMs: 30000, everyMs: 250 });
+			if (!(await until(async () => (await stateOf())?.available === true, { timeoutMs: 30000, everyMs: 250 }))) return "the vertical canvas did not attach within 30 s of the restart";
 
 			if ((await stateOf()).eb_profile_enabled !== false) return "the profile flag is still on";
 		});
@@ -391,10 +402,16 @@ export default {
 			restartWithKeys({ EnableMultitrackVideo: "true", MultitrackVideoConfigOverrideEnabled: "true", MultitrackVideoConfigOverride: OVERRIDE_SETTING }, CUSTOM_SERVICE));
 
 		if (restarted.status === "pass") {
-			await r.step("rtmp_custom with an enabled override is eb_available", () =>
-				expectEb(null, { available: true, enabled: true, willAttempt: true, needsRebuild: false }));
-			await r.step("a Twitch service stays eb_available with the override on", () =>
-				expectEb(TWITCH, { available: true, enabled: true, willAttempt: true, needsRebuild: false }));
+			const built = handlerBuilt(SERVICES.custom);
+			await r.step(`rtmp_custom with an enabled override is ${customServed ? "" : "not "}eb_available on this OBS version`, () =>
+				expectEb(null, { available: built && customServed, enabled: true, willAttempt: built, needsRebuild: false }));
+			await r.step("a Twitch service is eb_available when the handler was built, with the override on", () =>
+				expectEb(TWITCH, { available: built, enabled: true, willAttempt: built, needsRebuild: !built }));
+
+			if (!built || !customServed) {
+				r.skip("a multitrack main start reports its route, carries the vertical canvas and locks what it read", "needs an rtmp_custom override that this OBS version serves");
+				return [...summary.results, ...r.list];
+			}
 
 			await r.step("a multitrack main start reports its route, carries the vertical canvas and locks what it read", async () => {
 				const hold = await holdOpen();
