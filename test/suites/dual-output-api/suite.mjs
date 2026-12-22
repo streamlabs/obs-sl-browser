@@ -151,6 +151,7 @@ export default {
 		const serviceFile = existsSync(servicePath) ? readFileSync(servicePath, "utf8") : null;
 		// An rtmp_common service services.json does not know, so it has no multitrack configuration url
 		const CUSTOM_SERVICE = JSON.stringify({ type: "rtmp_custom", settings: { server: "rtmp://127.0.0.1/slt-eb", key: "slt-key" } });
+		const TWITCH_SERVICE = JSON.stringify({ type: "rtmp_common", settings: { service: "Twitch", server: "auto", key: "slt-key" } });
 		const URLLESS_SERVICE =JSON.stringify({ type: "rtmp_common", settings: { service: "__slt_no_such_service", server: "rtmp://127.0.0.1/slt", key: "slt-key" } });
 		// Two x264 encoders, one per canvas (canvas_index 0 is the main canvas, 1 the vertical one)
 		const OVERRIDE = JSON.stringify({
@@ -364,7 +365,7 @@ export default {
 			await r.step("the fallback question holds the main stream in preparing and refuses mode and settings changes", () => fallbackStart("rtmp"));
 
 			restarted = await r.step("OBS restarts for a second fallback", () =>
-				restartWithKeys({ EnableMultitrackVideo: "true", MultitrackVideoConfigOverrideEnabled: "false", MultitrackVideoConfigOverride: '{"text":""}' }));
+				restartWithKeys({ EnableMultitrackVideo: "true", MultitrackVideoConfigOverrideEnabled: "false", MultitrackVideoConfigOverride: '{"text":""}' }, TWITCH_SERVICE));
 
 			if (restarted.status === "pass") {
 				await r.step("answering Yes to the fallback question reports a single track, and warns in enhanced_broadcasting mode", () => fallbackStart("enhanced_broadcasting"));

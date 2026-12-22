@@ -364,6 +364,10 @@ bool SlDualController::mainStreamBusy() const
 
 void SlDualController::refreshEbMirror()
 {
+	// OBS's recording-output getter dereferences the output handler unchecked, and that doesn't exist until loading finishes.
+	if (!m_frontendLoaded)
+		return;
+
 	obs_output_t *handlerOutput = obs_frontend_get_recording_output();
 
 	// Not built yet, so there is nothing to compare with.

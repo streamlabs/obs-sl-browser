@@ -63,9 +63,14 @@ class SlDualController
 // The stub has no controller, so the output handler mirror lives here: a service swap after the handler was built leaves it stale.
 static obs_weak_output_t *s_ebHandler = nullptr;
 static bool s_ebWillAttempt = false;
+// OBS's recording-output getter dereferences the output handler unchecked, and that doesn't exist until loading finishes.
+static bool s_frontendLoaded = false;
 
 static void stubRefreshEbMirror()
 {
+	if (!s_frontendLoaded)
+		return;
+
 	obs_output_t *handlerOutput = obs_frontend_get_recording_output();
 
 	if (!handlerOutput)
@@ -85,6 +90,9 @@ static void stubRefreshEbMirror()
 
 static void stubFrontendEvent(enum obs_frontend_event event, void *)
 {
+	if (event == OBS_FRONTEND_EVENT_FINISHED_LOADING)
+		s_frontendLoaded = true;
+
 	if (event == OBS_FRONTEND_EVENT_PROFILE_CHANGED || event == OBS_FRONTEND_EVENT_FINISHED_LOADING)
 		stubRefreshEbMirror();
 }
@@ -102,7 +110,6 @@ void SlDualOutput::initialize()
 {
 	blog(LOG_INFO, SL_DUAL_LOG_PREFIX "built against OBS %s, below the canvas API floor; dual output is disabled", SL_DUAL_OBS_VERSION_RAW);
 	obs_frontend_add_event_callback(stubFrontendEvent, nullptr);
-	stubRefreshEbMirror();
 }
 
 void SlDualOutput::shutdown()
@@ -113,6 +120,7 @@ void SlDualOutput::shutdown()
 		obs_weak_output_release(s_ebHandler);
 
 	s_ebHandler = nullptr;
+	s_frontendLoaded = false;
 }
 
 bool SlDualOutput::available() const
