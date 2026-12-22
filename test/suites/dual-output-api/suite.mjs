@@ -32,10 +32,13 @@
  */
 
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { results, until } from "../../harness/suite.mjs";
 import { sleep } from "../../harness/obs.mjs";
 import { latestLog } from "../../harness/profile.mjs";
+import { closeWindow, windowTitles } from "../../harness/windows.mjs";
 
 const SETTLE_MS = 800;
 
@@ -43,7 +46,7 @@ export default {
 	name: "dual-output-api",
 	description: "the vertical canvas api, and the isolation it rests on",
 	collection: "DualOutput.json",
-	timeoutMs: 420000,
+	timeoutMs: 600000,
 
 	async run(ctx) {
 		const { cdp, dir, say } = ctx;
@@ -132,10 +135,10 @@ export default {
 		});
 
 		// OBS reads these profile keys when it builds its outputs, and nothing in the api writes them,
-		// so the flag matrix edits basic.ini while OBS is closed and restarts it. The throwaway profile
-		// is restored by the last restart.
+		// so the flag matrix edits basic.ini (and service.json) while OBS is closed and restarts it. The
+		// throwaway profile is restored by the last restart.
 		if (!ctx.restart) {
-			r.skip("eb_available follows the profile flag, the service and the config override", "needs a launched OBS");
+			r.skip("eb_will_attempt and eb_needs_rebuild follow the profile flag, the service and the config override", "needs a launched OBS");
 			return [...summary.results, ...r.list];
 		}
 
@@ -146,49 +149,238 @@ export default {
 		const CUSTOM = ["rtmp_custom", "RTMP", "rtmp://127.0.0.1/slt-eb", false, "", "", "slt-key"];
 		const servicePath = join(ctx.configDir, "basic", "profiles", "SLTest", "service.json");
 		const serviceFile = existsSync(servicePath) ? readFileSync(servicePath, "utf8") : null;
+		// An rtmp_common service services.json does not know, so it has no multitrack configuration url
+		const CUSTOM_SERVICE = JSON.stringify({ type: "rtmp_custom", settings: { server: "rtmp://127.0.0.1/slt-eb", key: "slt-key" } });
+		const TWITCH_SERVICE = JSON.stringify({ type: "rtmp_common", settings: { service: "Twitch", server: "auto", key: "slt-key" } });
+		const URLLESS_SERVICE =JSON.stringify({ type: "rtmp_common", settings: { service: "__slt_no_such_service", server: "rtmp://127.0.0.1/slt", key: "slt-key" } });
+		// Two x264 encoders, one per canvas (canvas_index 0 is the main canvas, 1 the vertical one)
+		const OVERRIDE = JSON.stringify({
+			meta: { service: "slt", schema_version: "2024-06-04", config_id: "slt" },
+			ingest_endpoints: [{ protocol: "RTMP", url_template: "rtmp://127.0.0.1:1/{stream_key}" }],
+			encoder_configurations: [0, 1].map((canvas_index) => ({
+				type: "obs_x264",
+				width: canvas_index ? 360 : 640,
+				height: canvas_index ? 640 : 360,
+				framerate: { numerator: 30, denominator: 1 },
+				settings: { rate_control: "CBR", bitrate: 500, preset: "ultrafast" },
+				canvas_index,
+			})),
+			audio_configurations: { live: [{ codec: "AAC", track_id: 1, channels: 2, settings: { bitrate: 128 } }] },
+		});
+		// OBS stores the override text inside a json object
+		const OVERRIDE_SETTING = JSON.stringify({ text: OVERRIDE });
 		let originalIni = null;
 
-		// Before OBS 32.0.1 an rtmp_custom override is not served without multitrack developer mode
-		const log = latestLog(join(ctx.configDir, "logs"));
-		const found = log && /\bOBS (\d+)\.(\d+)\.(\d+)/.exec(readFileSync(log, "utf8"));
-		const [major, minor, patch] = found ? found.slice(1).map(Number) : [0, 0, 0];
-		const customServed = major > 32 || (major === 32 && (minor > 0 || patch >= 1));
+		const obsLog = () => {
+			const path = latestLog(join(ctx.configDir, "logs"));
+			return path ? readFileSync(path, "utf8") : "";
+		};
 
-		const restartWithKeys = async (keys) => {
+		// OBS version from the log header; the multitrack rules changed in 32.0.0 and 32.0.1 (see slDualEbDecision)
+		const found = /\bOBS (\d+)\.(\d+)\.(\d+)/.exec(obsLog());
+		const [major, minor, patch] = found ? found.slice(1).map(Number) : [0, 0, 0];
+		const atLeast = (maj, min, pat) => major > maj || (major === maj && (minor > min || (minor === min && patch >= pat)));
+		// Whether OBS builds its multitrack handler with the profile flag on; `hasUrl` is the service's multitrack configuration url
+		const handlerBuilt = ({ hasUrl, isCustom }) => !atLeast(32, 0, 0) || (atLeast(32, 0, 1) ? hasUrl || isCustom : hasUrl);
+		// An rtmp_custom override is served only from 32.0.1; other services need a configuration url
+		const SERVICES = { twitch: { hasUrl: true, isCustom: false }, custom: { hasUrl: false, isCustom: true }, urlless: { hasUrl: false, isCustom: false } };
+		const customServed = atLeast(32, 0, 1);
+
+		// A listener that accepts and never answers keeps an rtmp connect pending until hangUp()
+		const holdOpen = () =>
+			new Promise((resolve) => {
+				const sockets = new Set();
+				let hungUp = false;
+				const server = createServer((socket) => {
+					// OBS connects asynchronously, so a connect can arrive after hangUp()
+					if (hungUp) return socket.destroy();
+					sockets.add(socket);
+					socket.on("error", () => {});
+					socket.on("close", () => sockets.delete(socket));
+				});
+				const hangUp = () => {
+					hungUp = true;
+					sockets.forEach((s) => s.destroy());
+				};
+				server.listen(0, "127.0.0.1", () => resolve({ port: server.address().port, hangUp, close: () => { hangUp(); server.close(); } }));
+			});
+
+		// Enter on a QMessageBox presses its default button, which for OBS's fallback question is Yes
+		const pressEnter = (title) => {
+			const source = [
+				"using System; using System.Text; using System.Runtime.InteropServices;",
+				"public static class SltEnter {",
+				"  delegate bool EnumProc(IntPtr hwnd, IntPtr lParam);",
+				'  [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc proc, IntPtr lParam);',
+				'  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int max);',
+				'  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);',
+				'  [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);',
+				"  public static bool Press(string title, uint pid) {",
+				"    bool found = false;",
+				"    EnumWindows((h, l) => {",
+				"      uint owner; GetWindowThreadProcessId(h, out owner);",
+				"      var text = new StringBuilder(256); GetWindowText(h, text, 256);",
+				"      if (owner != pid || text.ToString() != title) return true;",
+				"      PostMessage(h, 0x100, (IntPtr)0x0D, IntPtr.Zero);",
+				"      PostMessage(h, 0x101, (IntPtr)0x0D, IntPtr.Zero);",
+				"      found = true;",
+				"      return false;",
+				"    }, IntPtr.Zero);",
+				"    return found;",
+				"  }",
+				"}",
+			].join("\n");
+			const command = `Add-Type -TypeDefinition @'\n${source}\n'@\n[SltEnter]::Press('${title}', ${ctx.obs.pid})`;
+			const out = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(command, "utf16le").toString("base64")], { encoding: "utf8", timeout: 30000, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
+			return out.trim() === "True";
+		};
+
+		// OBS answers a failed stream with a modal that would stop the next restart
+		const dismiss = async (title) => {
+			await until(() => windowTitles(ctx.workDir, ctx.obs.pid).includes(title), { timeoutMs: 5000, everyMs: 250 });
+			closeWindow(ctx.workDir, title, ctx.obs.pid);
+		};
+
+		// With the override off OBS has no config for a custom service, and asks whether to go on without multitrack. The question
+		// is a modal raised while the stream is still being prepared, so it is the stable window for that state. Once per OBS
+		// session: a second fallback leaves OBS without its stop signal, so the stream never ends for the frontend.
+		const fallbackStart = async (modeName) => {
+			const hold = await holdOpen();
+			const video = "__slt_main_video";
+			const question = "Failed to start streaming";
+			const dualBefore = await ctx.cdp.call("dualoutput_getStreamSettings");
+			let idle = false;
+			let started = false;
+
+			try {
+				// dualoutput_startStream needs a server before it gets as far as the main stream check
+				await ctx.cdp.call("dualoutput_setStreamSettings", JSON.stringify({ server: "rtmp://127.0.0.1:1/none", key: "k" }));
+
+				const made = await ctx.cdp.call("obs_source_create", "color_source_v3", video, "", "");
+				if (made.error) return `obs_source_create: ${made.error}`;
+
+				const set = await useService(["rtmp_custom", "RTMP", `rtmp://127.0.0.1:${hold.port}/slt`, false, "", "", "slt-key"]);
+				if (set.error) return `obs_set_stream_settings: ${set.error}`;
+
+				const mode = await ctx.cdp.call("dualoutput_setOutputMode", modeName);
+				if (mode.error) return `setOutputMode: ${mode.error}`;
+
+				const click = await ctx.cdp.call("qt_click_stream_button");
+				if (click.status !== "success") return `qt_click_stream_button: ${JSON.stringify(click)}`;
+				started = true;
+
+				if (!(await until(() => windowTitles(ctx.workDir, ctx.obs.pid).includes(question), { timeoutMs: 10000, everyMs: 250 }))) {
+					return `OBS showed no fallback question; windows: ${windowTitles(ctx.workDir, ctx.obs.pid).join(" | ")}`;
+				}
+
+				const preparing = await stateOf();
+				if (preparing.main_stream !== "preparing") return `main_stream was '${preparing.main_stream}' while OBS was asking`;
+
+				const refusals = {
+					setOutputMode: await ctx.cdp.call("dualoutput_setOutputMode", modeName === "rtmp" ? "enhanced_broadcasting" : "rtmp"),
+					obs_set_stream_settings: await useService(CUSTOM),
+					...(modeName === "rtmp"
+						? { startStream: await ctx.cdp.call("dualoutput_startStream") }
+						: { setEnabled: await ctx.cdp.call("dualoutput_setEnabled", false) }),
+				};
+
+				for (const [name, answer] of Object.entries(refusals)) {
+					if (!answer?.error) return `${name} was accepted while the main stream was preparing: ${JSON.stringify(answer)}`;
+				}
+
+				if (modeName === "rtmp" && !/preparing/.test(refusals.startStream.error)) return `startStream was refused for another reason: ${refusals.startStream.error}`;
+				if ((await stateOf()).stream_state !== "idle") return "our own output started while the main stream was preparing";
+
+				if (!pressEnter(question)) return "could not answer the fallback question";
+
+				if (!(await until(async () => (await stateOf()).main_stream === "single", { timeoutMs: 15000, everyMs: 100 }))) {
+					return `main_stream was '${(await stateOf()).main_stream}' after answering Yes`;
+				}
+
+				if ((await stateOf()).vertical_in_main_stream !== false) return "vertical_in_main_stream was set on a single track";
+
+				if (modeName === "enhanced_broadcasting" && !/fell back to a single track/.test(obsLog())) return "the OBS log has no fallback warning";
+			} finally {
+				if (started) {
+					// An early return leaves the question open, and declining it raises an error dialog with the same title
+					for (let i = 0; i < 3 && closeWindow(ctx.workDir, question, ctx.obs.pid); i++) {
+						await until(() => windowTitles(ctx.workDir, ctx.obs.pid).includes(question), { timeoutMs: 1500, everyMs: 250 });
+					}
+				}
+				hold.hangUp();
+				if (started) {
+					idle = await until(async () => (await stateOf()).main_stream === "idle", { timeoutMs: 20000, everyMs: 200 });
+					await dismiss("Failed to connect");
+				}
+				hold.close();
+				await ctx.cdp.call("obs_source_destroy", video);
+				await ctx.cdp.call("dualoutput_setOutputMode", "rtmp");
+				await ctx.cdp.call("dualoutput_setStreamSettings", JSON.stringify({ server: dualBefore.server ?? "", key: dualBefore.key ?? "" }));
+			}
+
+			if (started && !idle) return "main_stream never went back to idle after the connection failed";
+		};
+
+		const restartWithKeys = async (keys, service = null) => {
 			await ctx.restart({
 				afterClose: () => {
 					originalIni ??= readFileSync(iniPath, "utf8");
 					const body = originalIni.replace(/^\[Stream1\][^[]*/m, "").trimEnd();
 					const lines = keys ? ["[Stream1]", ...Object.entries(keys).map(([k, v]) => `${k}=${v}`), ""] : [];
 					writeFileSync(iniPath, `${body}\n\n${lines.join("\n")}`, "utf8");
+					if (service) writeFileSync(servicePath, service, "utf8");
 				},
 			});
 			if (!(await until(async () => (await stateOf())?.available === true, { timeoutMs: 30000, everyMs: 250 }))) return "the vertical canvas did not attach within 30 s of the restart";
 		};
 
-		const expectEb = async (req, available, enabled) => {
-			const set = await useService(req);
-			if (set.error) return `obs_set_stream_settings: ${set.error}`;
+		// `req` null reads the state as the restart left it
+		const expectEb = async (req, want) => {
+			let set = null;
+			if (req) {
+				set = await useService(req);
+				if (set.error) return `obs_set_stream_settings: ${set.error}`;
+			}
 			const s = await stateOf();
-			if (s.eb_available !== available) return `eb_available was ${s.eb_available}, expected ${available}`;
-			if (s.eb_profile_enabled !== enabled) return `eb_profile_enabled was ${s.eb_profile_enabled}, expected ${enabled}`;
+			for (const [key, value] of Object.entries({ eb_available: want.available, eb_profile_enabled: want.enabled, eb_will_attempt: want.willAttempt, eb_needs_rebuild: want.needsRebuild })) {
+				if (s[key] !== value) return `${key} was ${s[key]}, expected ${value}`;
+			}
+			if (set && (set.eb_will_attempt !== want.willAttempt || set.eb_needs_rebuild !== want.needsRebuild)) {
+				return `obs_set_stream_settings reported will_attempt ${set.eb_will_attempt}, needs_rebuild ${set.eb_needs_rebuild}`;
+			}
 		};
 
-		await r.step("with the profile flag off, a Twitch service is not eb_available", () => expectEb(TWITCH, false, false));
+		await r.step("with the profile flag off, a Twitch service is not eb_available and needs no rebuild", () =>
+			expectEb(TWITCH, { available: false, enabled: false, willAttempt: false, needsRebuild: false }));
 
-		let restarted = await r.step("OBS restarts with Enhanced Broadcasting on and the config override off", () =>
+		let restarted = await r.step("OBS restarts with Enhanced Broadcasting on, the Twitch service and the config override off", () =>
 			restartWithKeys({ EnableMultitrackVideo: "true", MultitrackVideoConfigOverrideEnabled: "false", MultitrackVideoConfigOverride: '{"text":""}' }));
 
 		if (restarted.status === "pass") {
-			await r.step("with the flag on, a Twitch service is eb_available", () => expectEb(TWITCH, true, true));
-			await r.step("with the flag on, rtmp_custom without an enabled override is not eb_available", () => expectEb(CUSTOM, false, true));
+			await r.step("a handler built with the flag on and Twitch will attempt Enhanced Broadcasting", () =>
+				expectEb(null, { available: true, enabled: true, willAttempt: true, needsRebuild: false }));
+			await r.step("rtmp_custom without an enabled override is not eb_available, and needs a rebuild where OBS would not build it", () =>
+				expectEb(CUSTOM, { available: false, enabled: true, willAttempt: true, needsRebuild: !handlerBuilt(SERVICES.custom) }));
 
-			restarted = await r.step("OBS restarts with the config override on", () =>
-				restartWithKeys({ EnableMultitrackVideo: "true", MultitrackVideoConfigOverrideEnabled: "true", MultitrackVideoConfigOverride: '{"text":"slt-override"}' }));
+			await r.step("the fallback question holds the main stream in preparing and refuses mode and settings changes", () => fallbackStart("rtmp"));
+
+			restarted = await r.step("OBS restarts for a second fallback", () =>
+				restartWithKeys({ EnableMultitrackVideo: "true", MultitrackVideoConfigOverrideEnabled: "false", MultitrackVideoConfigOverride: '{"text":""}' }, TWITCH_SERVICE));
 
 			if (restarted.status === "pass") {
-				await r.step(`rtmp_custom with an enabled override is ${customServed ? "" : "not "}eb_available on this OBS version`, () => expectEb(CUSTOM, customServed, true));
-				await r.step("a Twitch service stays eb_available with the override on", () => expectEb(TWITCH, true, true));
+				await r.step("answering Yes to the fallback question reports a single track, and warns in enhanced_broadcasting mode", () => fallbackStart("enhanced_broadcasting"));
+			}
+
+			restarted = await r.step("OBS restarts with the flag on and a service that has no configuration url", () =>
+				restartWithKeys({ EnableMultitrackVideo: "true", MultitrackVideoConfigOverrideEnabled: "false", MultitrackVideoConfigOverride: '{"text":""}' }, URLLESS_SERVICE));
+
+			if (restarted.status === "pass") {
+				await r.step("a handler built for a service without a configuration url keeps that decision, and switching to Twitch follows the OBS rules", async () => {
+					const built = handlerBuilt(SERVICES.urlless);
+					const before = await expectEb(null, { available: false, enabled: true, willAttempt: built, needsRebuild: false });
+					if (before) return before;
+					return expectEb(TWITCH, { available: built, enabled: true, willAttempt: built, needsRebuild: !built });
+				});
 			}
 		}
 
@@ -205,6 +397,84 @@ export default {
 
 			if ((await stateOf()).eb_profile_enabled !== false) return "the profile flag is still on";
 		});
+
+		// Last session: a failed multitrack connect crashes libobs at exit, so nothing restarts after it and the next launch reseeds the profile
+		restarted = await r.step("OBS restarts with the config override on and an rtmp_custom main service", () =>
+			restartWithKeys({ EnableMultitrackVideo: "true", MultitrackVideoConfigOverrideEnabled: "true", MultitrackVideoConfigOverride: OVERRIDE_SETTING }, CUSTOM_SERVICE));
+
+		if (restarted.status === "pass") {
+			const built = handlerBuilt(SERVICES.custom);
+			await r.step(`rtmp_custom with an enabled override is ${customServed ? "" : "not "}eb_available on this OBS version`, () =>
+				expectEb(null, { available: built && customServed, enabled: true, willAttempt: built, needsRebuild: false }));
+			await r.step("a Twitch service is eb_available when the handler was built, with the override on", () =>
+				expectEb(TWITCH, { available: built, enabled: true, willAttempt: built, needsRebuild: !built }));
+
+			if (!built || !customServed) {
+				r.skip("a multitrack main start reports its route, carries the vertical canvas and locks what it read", "needs an rtmp_custom override that this OBS version serves");
+				return [...summary.results, ...r.list];
+			}
+
+			await r.step("a multitrack main start reports its route, carries the vertical canvas and locks what it read", async () => {
+				const hold = await holdOpen();
+				const video = "__slt_main_video";
+				let mode = null;
+				let idle = false;
+
+				try {
+					// OBS asks to confirm a start with no video source, and that modal would hold the click
+					const made = await ctx.cdp.call("obs_source_create", "color_source_v3", video, "", "");
+					if (made.error) return `obs_source_create: ${made.error}`;
+
+					const set = await useService(["rtmp_custom", "RTMP", `rtmp://127.0.0.1:${hold.port}/slt`, false, "", "", "slt-key"]);
+					if (set.error) return `obs_set_stream_settings: ${set.error}`;
+
+					mode = (await stateOf()).output_mode;
+					const claim = await ctx.cdp.call("dualoutput_setOutputMode", "enhanced_broadcasting");
+					if (claim.error) return `setOutputMode: ${claim.error}`;
+
+					const click = await ctx.cdp.call("qt_click_stream_button");
+					if (click.status !== "success") return `qt_click_stream_button: ${JSON.stringify(click)}; windows: ${windowTitles(ctx.workDir, ctx.obs.pid).join(" | ")}`;
+
+					if (!(await until(async () => (await stateOf()).main_stream === "multitrack", { timeoutMs: 15000, everyMs: 100 }))) {
+						return `main_stream stayed '${(await stateOf()).main_stream}' after the start`;
+					}
+
+					const live = await stateOf();
+					if (live.vertical_in_main_stream !== true) return "the multitrack output is not encoding the vertical canvas";
+					if (live.eb_canvas_claimed !== true) return "the canvas was not claimed during the start";
+					if (!/canvases:\s+Main, Streamlabs Vertical/.test(obsLog())) return "the OBS log has no 'canvases: Main, Streamlabs Vertical' line";
+
+					const refusals = {
+						"setOutputMode": await ctx.cdp.call("dualoutput_setOutputMode", "rtmp"),
+						"setEnabled": await ctx.cdp.call("dualoutput_setEnabled", false),
+						"obs_set_stream_settings": await useService(CUSTOM),
+						"startStream": await ctx.cdp.call("dualoutput_startStream"),
+					};
+
+					for (const [name, answer] of Object.entries(refusals)) {
+						if (!answer?.error) return `${name} was accepted during the main start: ${JSON.stringify(answer)}`;
+					}
+
+					const after = await stateOf();
+					if (after.output_mode !== "enhanced_broadcasting" || after.enabled !== true || after.eb_canvas_claimed !== true) {
+						return `a refused call changed the state: ${JSON.stringify(after)}`;
+					}
+				} finally {
+					// A connect that fails is what ends the attempt; OBS answers it with a modal
+					hold.hangUp();
+					idle = await until(async () => (await stateOf()).main_stream === "idle", { timeoutMs: 20000, everyMs: 200 });
+					await dismiss("Failed to connect");
+					hold.close();
+					await ctx.cdp.call("obs_source_destroy", video);
+					if (mode) await ctx.cdp.call("dualoutput_setOutputMode", mode);
+				}
+
+				if (!idle) return "main_stream never went back to idle after the connection failed";
+
+				const done = await stateOf();
+				if (done.vertical_in_main_stream !== false) return "vertical_in_main_stream outlived the attempt";
+			});
+		}
 
 		return [...summary.results, ...r.list];
 	},

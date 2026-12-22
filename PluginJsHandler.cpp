@@ -781,42 +781,6 @@ void PluginJsHandler::JS_GET_STREAMSETTINGS(const json11::Json &params, std::str
 		Qt::BlockingQueuedConnection);
 }
 
-// Whether OBS's BasicOutputHandler builds its multitrack output for this service (rule changed in 32.0.0 and 32.0.1).
-static bool ebOutputBuilds(obs_service_t *service)
-{
-	if (!service)
-		return false;
-
-	bool profileEnabled = false;
-	bool profileFlagSet = false;
-
-	if (config_t *profile = obs_frontend_get_profile_config())
-	{
-		profileEnabled = config_get_bool(profile, "Stream1", "EnableMultitrackVideo");
-		profileFlagSet = config_has_user_value(profile, "Stream1", "EnableMultitrackVideo");
-	}
-
-	const char *serviceId = obs_service_get_id(service);
-	bool isCustom = serviceId && strcmp(serviceId, "rtmp_custom") == 0;
-
-	OBSDataAutoRelease settings = obs_service_get_settings(service);
-	bool hasUrl = obs_data_has_user_value(settings, "multitrack_video_configuration_url");
-
-	const uint32_t obsVersion = obs_get_version();
-
-	if (obsVersion < MAKE_SEMANTIC_VERSION(32, 0, 0))
-		return profileFlagSet ? profileEnabled : hasUrl;
-
-	if (obsVersion < MAKE_SEMANTIC_VERSION(32, 0, 1))
-		return profileEnabled && hasUrl;
-
-	return profileEnabled && (hasUrl || isCustom);
-}
-
-// OBS builds its outputs when a profile loads, so a service swap that flips ebOutputBuilds() leaves the live handler wrong until the next profile switch.
-static bool g_ebOutputsStale = false;
-static bool g_ebProfileSwitching = false;
-
 void PluginJsHandler::JS_SET_STREAMSETTINGS(const json11::Json &params, std::string &out_jsonReturn)
 {
 	QMainWindow *mainWindow = (QMainWindow *)obs_frontend_get_main_window();
@@ -846,6 +810,16 @@ void PluginJsHandler::JS_SET_STREAMSETTINGS(const json11::Json &params, std::str
 	QMetaObject::invokeMethod(
 		mainWindow,
 		[mainWindow, &type, &service, &namedService, &protocol, &server, use_auth, &username, &password, &key, &out_jsonReturn]() {
+			SlDualOutput &dual = SlDualOutput::instance();
+
+			if (dual.mainStreamBusy())
+			{
+				out_jsonReturn = Json(Json::object({{"error", "Stream settings cannot change while the main OBS stream is live or starting"}})).dump();
+				return;
+			}
+
+			dual.refreshEbMirror();
+
 			obs_service_t *oldService = obs_frontend_get_streaming_service();
 			OBSDataAutoRelease hotkeyData = obs_hotkeys_save_service(oldService);
 
@@ -874,22 +848,20 @@ void PluginJsHandler::JS_SET_STREAMSETTINGS(const json11::Json &params, std::str
 				return;
 			}
 
-			const bool buildsBefore = ebOutputBuilds(oldService);
-
 			obs_frontend_set_streaming_service(newService);
 			obs_frontend_save_streaming_service();
 
-			if (ebOutputBuilds(newService) != buildsBefore)
-				g_ebOutputsStale = true;
-
 			OBSDataAutoRelease applied = obs_service_get_settings(newService);
 			const char *configUrl = obs_data_get_string(applied, "multitrack_video_configuration_url");
+			const SlDualEbState eb = dual.ebState();
 
 			out_jsonReturn = Json(Json::object({
 						      {"type", obs_service_get_id(newService)},
 						      {"service", obs_data_get_string(applied, "service")},
 						      {"server", obs_data_get_string(applied, "server")},
 						      {"eb_config_url_present", configUrl && *configUrl},
+						      {"eb_will_attempt", eb.willAttempt},
+						      {"eb_needs_rebuild", eb.needsRebuild},
 					      }))
 						 .dump();
 		},
@@ -4476,17 +4448,6 @@ void PluginJsHandler::JS_GET_CANVAS_DIMENSIONS(const json11::Json &params, std::
 /*static*/
 void PluginJsHandler::handle_obs_frontend_event(obs_frontend_event event, void *data)
 {
-	// Only a profile switch rebuilds the outputs, so only a CHANGING->CHANGED pair clears the flag. Rename and duplicate emit CHANGED alone.
-	if (event == OBS_FRONTEND_EVENT_PROFILE_CHANGING)
-		g_ebProfileSwitching = true;
-	else if (event == OBS_FRONTEND_EVENT_PROFILE_CHANGED)
-	{
-		if (g_ebProfileSwitching)
-			g_ebOutputsStale = false;
-
-		g_ebProfileSwitching = false;
-	}
-
 	PluginJsHandler::instance().updateDetachedGate(event);
 }
 
@@ -4733,37 +4694,9 @@ void PluginJsHandler::JS_DUALOUTPUT_GET_STATE(const json11::Json &params, std::s
 		for (const std::string &name : dual.sceneNames())
 			scenes.push_back(Json(name));
 
-		// eb_available = the live OBS output handler built its multitrack output and that output can get a config:
-		//	a configuration url, or for rtmp_custom an enabled override.
-		bool ebProfileEnabled = false;
-		bool configOverride = false;
-
-		if (config_t *profile = obs_frontend_get_profile_config())
-		{
-			ebProfileEnabled = config_get_bool(profile, "Stream1", "EnableMultitrackVideo");
-
-			// OBS stores the override as a {"text": ...} wrapper
-			const char *overrideJson = config_get_string(profile, "Stream1", "MultitrackVideoConfigOverride");
-			OBSDataAutoRelease overrideData = obs_data_create_from_json(overrideJson ? overrideJson : "");
-			const char *overrideText = overrideData ? obs_data_get_string(overrideData, "text") : "";
-			configOverride = config_get_bool(profile, "Stream1", "MultitrackVideoConfigOverrideEnabled") && overrideText && *overrideText;
-		}
-
-		bool ebAvailable = false;
-
-		// Borrowed, like the other obs_frontend_get_streaming_service() callers here.
-		if (obs_service_t *service = obs_frontend_get_streaming_service())
-		{
-			const char *serviceId = obs_service_get_id(service);
-			bool isCustom = serviceId && strcmp(serviceId, "rtmp_custom") == 0;
-
-			OBSDataAutoRelease settings = obs_service_get_settings(service);
-			const char *url = obs_data_get_string(settings, "multitrack_video_configuration_url");
-
-			// Before 32.0.1 an rtmp_custom override also needs OBS's multitrack developer mode, which a plugin can't see.
-			bool customServed = configOverride && obs_get_version() >= MAKE_SEMANTIC_VERSION(32, 0, 1);
-			ebAvailable = !g_ebOutputsStale && ebOutputBuilds(service) && (isCustom ? customServed : (url && *url));
-		}
+		// eb_available = OBS built its multitrack output and that output can get a config for the current service.
+		const SlDualEbDecision decision = slDualEbDecision();
+		const SlDualEbState eb = dual.ebState();
 
 		out_jsonReturn = Json(Json::object({
 					      {"available", dual.available()},
@@ -4774,8 +4707,13 @@ void PluginJsHandler::JS_DUALOUTPUT_GET_STATE(const json11::Json &params, std::s
 					      {"scene_links", dualSceneLinksJson()},
 					      {"stream_state", dual.streamState()},
 					      {"output_mode", slDualOutputModeToString(cfg.outputMode)},
-					      {"eb_available", ebAvailable},
-					      {"eb_profile_enabled", ebProfileEnabled},
+					      {"eb_available", eb.willAttempt && decision.served},
+					      {"eb_profile_enabled", decision.profileEnabled},
+					      {"eb_will_attempt", eb.willAttempt},
+					      {"eb_needs_rebuild", eb.needsRebuild},
+					      {"eb_canvas_claimed", eb.canvasClaimed},
+					      {"main_stream", eb.mainStream},
+					      {"vertical_in_main_stream", eb.verticalInMainStream},
 					      {"collection_clear_failed", dual.collectionClearFailed()},
 				      }))
 					 .dump();
@@ -4811,7 +4749,7 @@ void PluginJsHandler::JS_DUALOUTPUT_SET_ENABLED(const json11::Json &params, std:
 			return;
 		}
 
-		out_jsonReturn = Json(Json::object({{"error", "Dual output cannot be disabled while the main OBS stream is carrying the vertical canvas"}})).dump();
+		out_jsonReturn = Json(Json::object({{"error", "Dual output cannot be disabled while the main OBS stream is live or starting in enhanced_broadcasting mode"}})).dump();
 	});
 }
 
@@ -4886,7 +4824,7 @@ void PluginJsHandler::JS_DUALOUTPUT_SET_OUTPUT_MODE(const json11::Json &params, 
 			return;
 		}
 
-		out_jsonReturn = Json(Json::object({{"error", "Output mode cannot change while the main OBS stream is live"}})).dump();
+		out_jsonReturn = Json(Json::object({{"error", "Output mode cannot change while the main OBS stream is live or starting"}})).dump();
 	});
 }
 
@@ -5096,6 +5034,12 @@ void PluginJsHandler::JS_DUALOUTPUT_START_STREAM(const json11::Json &params, std
 		if (cfg.server.empty())
 		{
 			out_jsonReturn = Json(Json::object({{"error", "No stream server configured"}})).dump();
+			return;
+		}
+
+		if (dual.ebState().mainStream == "preparing")
+		{
+			out_jsonReturn = Json(Json::object({{"error", "The main OBS stream is preparing"}})).dump();
 			return;
 		}
 
