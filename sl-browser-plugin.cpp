@@ -239,10 +239,14 @@ void obs_module_post_load(void)
 	if (!roamingPath.empty())
 		CrashHandler::instance().addLogfilePath(roamingPath / L"StreamlabsOBS_CEF_Cache" / L"cef.log");
 
-	BPtr<char> obsBrowserLogUtf8 = os_get_config_path_ptr("obs-studio/plugin_config/obs-browser/debug.log");
+	if (obs_module_t *obsBrowserModule = obs_get_module("obs-browser"))
+	{
+		BPtr<char> obsBrowserLogRel = obs_module_get_config_path(obsBrowserModule, "debug.log");
+		BPtr<char> obsBrowserLogUtf8 = obsBrowserLogRel ? os_get_abs_path_ptr(obsBrowserLogRel) : nullptr;
 
-	if (obsBrowserLogUtf8)
-		CrashHandler::instance().addLogfilePath(WindowsFunctions::PathFromUtf8(obsBrowserLogUtf8));
+		if (obsBrowserLogUtf8)
+			CrashHandler::instance().addLogfilePath(WindowsFunctions::PathFromUtf8(obsBrowserLogUtf8));
+	}
 
 	/***
 	* Plugin begnis
