@@ -24,6 +24,33 @@ enum class SlDualSceneLinkResult
 	VerticalNotFound,
 };
 
+// OBS's multitrack decision for the current profile and service. Works in the stub build too.
+struct SlDualEbDecision
+{
+	// The raw EnableMultitrackVideo flag.
+	bool profileEnabled = false;
+	// Whether OBS would build its multitrack output now: the rule differs in 31.1.x, 32.0.0 and 32.0.1+.
+	bool willBuild = false;
+	// Whether a multitrack start could get a configuration for the current service.
+	bool served = false;
+};
+
+SlDualEbDecision slDualEbDecision();
+
+struct SlDualEbState
+{
+	// OBS's output handler was built to try multitrack, as of when it was built.
+	bool willAttempt = false;
+	// The profile or service changed since the handler was built, so a start would behave differently.
+	bool needsRebuild = false;
+	// Our canvas is the profile's multitrack extra canvas.
+	bool canvasClaimed = false;
+	// "idle" | "preparing" | "multitrack" | "single", or "unknown" in a stub build
+	std::string mainStream = "idle";
+	// The main stream's multitrack output is encoding our canvas.
+	bool verticalInMainStream = false;
+};
+
 // Forward declared rather than pulled from obs.h: below the canvas API floor obs.h has no obs_canvas_t at all,
 //	and this header still has to compile there for the stub build. Identical to obs_canvas_t where it does exist.
 struct obs_canvas;
@@ -79,6 +106,14 @@ public: // control surface, UI thread only
 
 	// True while a resize would be refused: our output is in use, or the main stream is carrying the canvas.
 	bool canvasSizeLocked() const;
+
+	// The main OBS stream is preparing, starting or live. A stub build only sees it live.
+	bool mainStreamBusy() const;
+
+	SlDualEbState ebState();
+
+	// Call before the service changes, so a handler OBS rebuilt meanwhile is judged by the service it was built with.
+	void refreshEbMirror();
 
 	bool startStream();
 	bool stopStream();

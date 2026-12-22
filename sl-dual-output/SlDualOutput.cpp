@@ -4,14 +4,98 @@
 #define SL_DUAL_ENABLED 1
 #endif
 
+#include <obs.hpp>
+#include <obs-frontend-api.h>
+#include <util/config-file.h>
+
+#include <cstring>
+
+SlDualEbDecision slDualEbDecision()
+{
+	SlDualEbDecision decision;
+	config_t *profile = obs_frontend_get_profile_config();
+	obs_service_t *service = obs_frontend_get_streaming_service(); // borrowed
+
+	if (!profile)
+		return decision;
+
+	const bool flagSet = config_has_user_value(profile, "Stream1", "EnableMultitrackVideo");
+	decision.profileEnabled = config_get_bool(profile, "Stream1", "EnableMultitrackVideo");
+
+	if (!service)
+		return decision;
+
+	// OBS stores the override as a {"text": ...} wrapper
+	const char *overrideJson = config_get_string(profile, "Stream1", "MultitrackVideoConfigOverride");
+	OBSDataAutoRelease overrideData = obs_data_create_from_json(overrideJson ? overrideJson : "");
+	const char *overrideText = overrideData ? obs_data_get_string(overrideData, "text") : "";
+	const bool configOverride = config_get_bool(profile, "Stream1", "MultitrackVideoConfigOverrideEnabled") && overrideText && *overrideText;
+
+	const char *serviceId = obs_service_get_id(service);
+	const bool isCustom = serviceId && strcmp(serviceId, "rtmp_custom") == 0;
+
+	OBSDataAutoRelease settings = obs_service_get_settings(service);
+	const bool hasUrl = obs_data_has_user_value(settings, "multitrack_video_configuration_url");
+	const char *url = obs_data_get_string(settings, "multitrack_video_configuration_url");
+
+	const uint32_t obsVersion = obs_get_version();
+
+	if (obsVersion < MAKE_SEMANTIC_VERSION(32, 0, 0))
+		decision.willBuild = flagSet ? decision.profileEnabled : hasUrl;
+	else if (obsVersion < MAKE_SEMANTIC_VERSION(32, 0, 1))
+		decision.willBuild = decision.profileEnabled && hasUrl;
+	else
+		decision.willBuild = decision.profileEnabled && (hasUrl || isCustom);
+
+	// Before 32.0.1 an rtmp_custom override also needs OBS's multitrack developer mode, which a plugin can't see.
+	const bool customServed = configOverride && obsVersion >= MAKE_SEMANTIC_VERSION(32, 0, 1);
+	decision.served = isCustom ? customServed : (url && *url);
+	return decision;
+}
+
 #if !SL_DUAL_ENABLED
 // Stub build (obs.ver below the canvas API floor): the public surface exists and does nothing, so the plugin's callers stay put.
-
-#include <obs.h>
 
 // never instantiated
 class SlDualController
 {};
+
+// The stub has no controller, so the output handler mirror lives here: a service swap after the handler was built leaves it stale.
+static obs_weak_output_t *s_ebHandler = nullptr;
+static bool s_ebWillAttempt = false;
+// OBS's recording-output getter dereferences the output handler unchecked, and that doesn't exist until loading finishes.
+static bool s_frontendLoaded = false;
+
+static void stubRefreshEbMirror()
+{
+	if (!s_frontendLoaded)
+		return;
+
+	obs_output_t *handlerOutput = obs_frontend_get_recording_output();
+
+	if (!handlerOutput)
+		return;
+
+	if (!s_ebHandler || !obs_weak_output_references_output(s_ebHandler, handlerOutput))
+	{
+		if (s_ebHandler)
+			obs_weak_output_release(s_ebHandler);
+
+		s_ebHandler = obs_output_get_weak_output(handlerOutput);
+		s_ebWillAttempt = slDualEbDecision().willBuild;
+	}
+
+	obs_output_release(handlerOutput);
+}
+
+static void stubFrontendEvent(enum obs_frontend_event event, void *)
+{
+	if (event == OBS_FRONTEND_EVENT_FINISHED_LOADING)
+		s_frontendLoaded = true;
+
+	if (event == OBS_FRONTEND_EVENT_PROFILE_CHANGED || event == OBS_FRONTEND_EVENT_FINISHED_LOADING)
+		stubRefreshEbMirror();
+}
 
 SlDualOutput::SlDualOutput() = default;
 SlDualOutput::~SlDualOutput() = default;
@@ -25,9 +109,19 @@ SlDualOutput &SlDualOutput::instance()
 void SlDualOutput::initialize()
 {
 	blog(LOG_INFO, SL_DUAL_LOG_PREFIX "built against OBS %s, below the canvas API floor; dual output is disabled", SL_DUAL_OBS_VERSION_RAW);
+	obs_frontend_add_event_callback(stubFrontendEvent, nullptr);
 }
 
-void SlDualOutput::shutdown() {}
+void SlDualOutput::shutdown()
+{
+	obs_frontend_remove_event_callback(stubFrontendEvent, nullptr);
+
+	if (s_ebHandler)
+		obs_weak_output_release(s_ebHandler);
+
+	s_ebHandler = nullptr;
+	s_frontendLoaded = false;
+}
 
 bool SlDualOutput::available() const
 {
@@ -88,6 +182,24 @@ bool SlDualOutput::setOutputMode(SlDualOutputMode)
 bool SlDualOutput::canvasSizeLocked() const
 {
 	return false;
+}
+bool SlDualOutput::mainStreamBusy() const
+{
+	return obs_frontend_streaming_active();
+}
+SlDualEbState SlDualOutput::ebState()
+{
+	stubRefreshEbMirror();
+
+	SlDualEbState state;
+	state.willAttempt = s_ebWillAttempt;
+	state.needsRebuild = slDualEbDecision().willBuild != s_ebWillAttempt;
+	state.mainStream = "unknown";
+	return state;
+}
+void SlDualOutput::refreshEbMirror()
+{
+	stubRefreshEbMirror();
 }
 bool SlDualOutput::startStream()
 {
@@ -259,6 +371,29 @@ bool SlDualOutput::setOutputMode(SlDualOutputMode mode)
 bool SlDualOutput::canvasSizeLocked() const
 {
 	return available() && m_controller->canvasSizeLocked();
+}
+
+bool SlDualOutput::mainStreamBusy() const
+{
+	return m_controller ? m_controller->mainStreamBusy() : obs_frontend_streaming_active();
+}
+
+SlDualEbState SlDualOutput::ebState()
+{
+	if (!m_controller)
+	{
+		SlDualEbState state;
+		state.willAttempt = slDualEbDecision().willBuild;
+		return state;
+	}
+
+	return m_controller->ebState();
+}
+
+void SlDualOutput::refreshEbMirror()
+{
+	if (m_controller)
+		m_controller->refreshEbMirror();
 }
 
 bool SlDualOutput::startStream()
