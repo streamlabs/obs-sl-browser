@@ -813,8 +813,9 @@ static bool ebOutputBuilds(obs_service_t *service)
 	return profileEnabled && (hasUrl || isCustom);
 }
 
-// OBS builds its outputs when a profile loads, so a service swap that flips ebOutputBuilds() leaves the live handler wrong until the next profile change.
+// OBS builds its outputs when a profile loads, so a service swap that flips ebOutputBuilds() leaves the live handler wrong until the next profile switch.
 static bool g_ebOutputsStale = false;
+static bool g_ebProfileSwitching = false;
 
 void PluginJsHandler::JS_SET_STREAMSETTINGS(const json11::Json &params, std::string &out_jsonReturn)
 {
@@ -4475,8 +4476,16 @@ void PluginJsHandler::JS_GET_CANVAS_DIMENSIONS(const json11::Json &params, std::
 /*static*/
 void PluginJsHandler::handle_obs_frontend_event(obs_frontend_event event, void *data)
 {
-	if (event == OBS_FRONTEND_EVENT_PROFILE_CHANGED)
-		g_ebOutputsStale = false;
+	// Only a profile switch rebuilds the outputs, so only a CHANGING->CHANGED pair clears the flag. Rename and duplicate emit CHANGED alone.
+	if (event == OBS_FRONTEND_EVENT_PROFILE_CHANGING)
+		g_ebProfileSwitching = true;
+	else if (event == OBS_FRONTEND_EVENT_PROFILE_CHANGED)
+	{
+		if (g_ebProfileSwitching)
+			g_ebOutputsStale = false;
+
+		g_ebProfileSwitching = false;
+	}
 
 	PluginJsHandler::instance().updateDetachedGate(event);
 }

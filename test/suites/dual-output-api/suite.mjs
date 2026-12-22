@@ -35,6 +35,7 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { results, until } from "../../harness/suite.mjs";
 import { sleep } from "../../harness/obs.mjs";
+import { latestLog } from "../../harness/profile.mjs";
 
 const SETTLE_MS = 800;
 
@@ -147,6 +148,12 @@ export default {
 		const serviceFile = existsSync(servicePath) ? readFileSync(servicePath, "utf8") : null;
 		let originalIni = null;
 
+		// Before OBS 32.0.1 an rtmp_custom override is not served without multitrack developer mode
+		const log = latestLog(join(ctx.configDir, "logs"));
+		const found = log && /\bOBS (\d+)\.(\d+)\.(\d+)/.exec(readFileSync(log, "utf8"));
+		const [major, minor, patch] = found ? found.slice(1).map(Number) : [0, 0, 0];
+		const customServed = major > 32 || (major === 32 && (minor > 0 || patch >= 1));
+
 		const restartWithKeys = async (keys) => {
 			await ctx.restart({
 				afterClose: () => {
@@ -156,7 +163,7 @@ export default {
 					writeFileSync(iniPath, `${body}\n\n${lines.join("\n")}`, "utf8");
 				},
 			});
-			await until(async () => (await stateOf())?.available === true, { timeoutMs: 30000, everyMs: 250 });
+			if (!(await until(async () => (await stateOf())?.available === true, { timeoutMs: 30000, everyMs: 250 }))) return "the vertical canvas did not attach within 30 s of the restart";
 		};
 
 		const expectEb = async (req, available, enabled) => {
@@ -180,7 +187,7 @@ export default {
 				restartWithKeys({ EnableMultitrackVideo: "true", MultitrackVideoConfigOverrideEnabled: "true", MultitrackVideoConfigOverride: '{"text":"slt-override"}' }));
 
 			if (restarted.status === "pass") {
-				await r.step("rtmp_custom with an enabled override is eb_available", () => expectEb(CUSTOM, true, true));
+				await r.step(`rtmp_custom with an enabled override is ${customServed ? "" : "not "}eb_available on this OBS version`, () => expectEb(CUSTOM, customServed, true));
 				await r.step("a Twitch service stays eb_available with the override on", () => expectEb(TWITCH, true, true));
 			}
 		}
@@ -194,7 +201,7 @@ export default {
 					else writeFileSync(servicePath, serviceFile, "utf8");
 				},
 			});
-			await until(async () => (await stateOf())?.available === true, { timeoutMs: 30000, everyMs: 250 });
+			if (!(await until(async () => (await stateOf())?.available === true, { timeoutMs: 30000, everyMs: 250 }))) return "the vertical canvas did not attach within 30 s of the restart";
 
 			if ((await stateOf()).eb_profile_enabled !== false) return "the profile flag is still on";
 		});
