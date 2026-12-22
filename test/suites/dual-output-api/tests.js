@@ -931,6 +931,60 @@
     });
   });
 
+  /* The main stream service. The snapshot is taken by the first test that changes it, and the
+     cleanup puts it back. */
+  function serviceBefore(ctx) {
+    if (ctx.serviceBefore) return Promise.resolve();
+    return call("obs_get_stream_settings").then(function (r) { ctx.serviceBefore = checkOk(r, "obs_get_stream_settings"); });
+  }
+
+  test("obs_set_stream_settings with a service name creates a real rtmp_common service with an Enhanced Broadcasting config", function (ctx) {
+    return serviceBefore(ctx).then(function () {
+      return call("obs_set_stream_settings", "rtmp_common", "", "auto", false, "", "", "slt-key", "Twitch");
+    }).then(function (r) {
+      checkOk(r, "obs_set_stream_settings Twitch");
+      check(r.type === "rtmp_common", "type was " + r.type);
+      check(r.service === "Twitch", "service was " + r.service);
+      check(r.server === "auto", "server was " + r.server);
+      check(r.eb_config_url_present === true, "Twitch did not advertise a multitrack config url");
+      return call("obs_get_stream_settings");
+    }).then(function (got) {
+      checkOk(got, "obs_get_stream_settings after Twitch");
+      check(got.service === "Twitch" && got.server === "auto" && got.key === "slt-key", "not stored: " + JSON.stringify(got));
+    });
+  });
+
+  test("an unknown rtmp_common service name is refused and the previous service stays", function () {
+    return call("obs_set_stream_settings", "rtmp_common", "", "auto", false, "", "", "other-key", "__slt_no_such_service").then(function (r) {
+      check(typeof r.error === "string" && r.error.length > 0, "no error for an unknown service: " + JSON.stringify(r));
+      return call("obs_get_stream_settings");
+    }).then(function (got) {
+      checkOk(got, "obs_get_stream_settings after the refusal");
+      check(got.service === "Twitch" && got.key === "slt-key", "the previous service was replaced: " + JSON.stringify(got));
+    });
+  });
+
+  test("the legacy seven argument obs_set_stream_settings still round-trips rtmp_custom", function () {
+    return call("obs_set_stream_settings", "rtmp_custom", "RTMP", "rtmp://127.0.0.1/slt-svc", true, "slt-user", "slt-pass", "custom-key").then(function (r) {
+      checkOk(r, "obs_set_stream_settings rtmp_custom");
+      check(r.type === "rtmp_custom", "type was " + r.type);
+      check(r.server === "rtmp://127.0.0.1/slt-svc", "server was " + r.server);
+      check(r.eb_config_url_present === false, "a custom service reported a config url");
+      return call("obs_get_stream_settings");
+    }).then(function (got) {
+      checkOk(got, "obs_get_stream_settings after custom");
+      check(got.server === "rtmp://127.0.0.1/slt-svc" && got.key === "custom-key", "not stored: " + JSON.stringify(got));
+      check(got.use_auth === true && got.username === "slt-user" && got.password === "slt-pass", "auth not stored: " + JSON.stringify(got));
+    });
+  });
+
+  test("getState reports eb_profile_enabled", function () {
+    return call("dualoutput_getState").then(function (s) {
+      checkOk(s, "getState");
+      check(typeof s.eb_profile_enabled === "boolean", "eb_profile_enabled is " + typeof s.eb_profile_enabled);
+    });
+  });
+
   /* ----------------------------------------------------------- cleanup --- */
 
   /* Resolves true once the output reports idle, false if the budget runs out. Cleanup carries on
@@ -950,6 +1004,15 @@
     }
 
     return poll();
+  }
+
+  // A service name means rtmp_common, none means rtmp_custom. Legacy obs_set_stream_settings stored
+  // the type id in "service", so those values are types, not names.
+  function restoreService(restore, b) {
+    if (b.service === "rtmp_custom") return restore("stream service", call("obs_set_stream_settings", "rtmp_custom", b.protocol, b.server, b.use_auth, b.username, b.password, b.key));
+    if (b.service === "rtmp_common") return restore("stream service", call("obs_set_stream_settings", "rtmp_common", b.protocol, b.server, b.use_auth, b.username, b.password, b.key));
+    if (b.service) return restore("stream service", call("obs_set_stream_settings", "rtmp_common", b.protocol, b.server, b.use_auth, b.username, b.password, b.key, b.service));
+    return restore("stream service", call("obs_set_stream_settings", b.server ? "rtmp_custom" : "rtmp_common", b.protocol, b.server, b.use_auth, b.username, b.password, b.key));
   }
 
   function cleanup(ctx) {
@@ -1017,6 +1080,8 @@
         : null;
     }).then(function () {
       return ctx.modeBefore ? restore("output mode", call("dualoutput_setOutputMode", ctx.modeBefore)) : null;
+    }).then(function () {
+      return ctx.serviceBefore ? restoreService(restore, ctx.serviceBefore) : null;
     }).then(function () {
       if (!ctx.settingsBefore) return null;
       var b = JSON.parse(JSON.stringify(ctx.settingsBefore));

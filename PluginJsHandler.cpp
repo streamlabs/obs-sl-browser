@@ -909,6 +909,42 @@ void PluginJsHandler::JS_GET_STREAMSETTINGS(const json11::Json &params, std::str
 		Qt::BlockingQueuedConnection);
 }
 
+// Whether OBS's BasicOutputHandler builds its multitrack output for this service (rule changed in 32.0.0 and 32.0.1).
+static bool ebOutputBuilds(obs_service_t *service)
+{
+	if (!service)
+		return false;
+
+	bool profileEnabled = false;
+	bool profileFlagSet = false;
+
+	if (config_t *profile = obs_frontend_get_profile_config())
+	{
+		profileEnabled = config_get_bool(profile, "Stream1", "EnableMultitrackVideo");
+		profileFlagSet = config_has_user_value(profile, "Stream1", "EnableMultitrackVideo");
+	}
+
+	const char *serviceId = obs_service_get_id(service);
+	bool isCustom = serviceId && strcmp(serviceId, "rtmp_custom") == 0;
+
+	OBSDataAutoRelease settings = obs_service_get_settings(service);
+	bool hasUrl = obs_data_has_user_value(settings, "multitrack_video_configuration_url");
+
+	const uint32_t obsVersion = obs_get_version();
+
+	if (obsVersion < MAKE_SEMANTIC_VERSION(32, 0, 0))
+		return profileFlagSet ? profileEnabled : hasUrl;
+
+	if (obsVersion < MAKE_SEMANTIC_VERSION(32, 0, 1))
+		return profileEnabled && hasUrl;
+
+	return profileEnabled && (hasUrl || isCustom);
+}
+
+// OBS builds its outputs when a profile loads, so a service swap that flips ebOutputBuilds() leaves the live handler wrong until the next profile switch.
+static bool g_ebOutputsStale = false;
+static bool g_ebProfileSwitching = false;
+
 void PluginJsHandler::JS_SET_STREAMSETTINGS(const json11::Json &params, std::string &out_jsonReturn)
 {
 	QMainWindow *mainWindow = (QMainWindow *)obs_frontend_get_main_window();
@@ -920,9 +956,10 @@ void PluginJsHandler::JS_SET_STREAMSETTINGS(const json11::Json &params, std::str
 	const auto &param6Value = params["param6"];
 	const auto &param7Value = params["param7"];
 	const auto &param8Value = params["param8"];
+	const auto &param9Value = params["param9"];
 
 	// "rtmp_custom" : "rtmp_common"
-	std::string service = param2Value.string_value();
+	std::string type = param2Value.string_value();
 	std::string protocol = param3Value.string_value();
 	std::string server = param4Value.string_value();
 	bool use_auth = param5Value.bool_value();
@@ -930,10 +967,13 @@ void PluginJsHandler::JS_SET_STREAMSETTINGS(const json11::Json &params, std::str
 	std::string password = param7Value.string_value();
 	std::string key = param8Value.string_value();
 
+	// services.json name, only for rtmp_common; otherwise "service" stays the type id
+	std::string namedService = type == "rtmp_common" ? param9Value.string_value() : "";
+	std::string service = namedService.empty() ? type : namedService;
+
 	QMetaObject::invokeMethod(
 		mainWindow,
-		[mainWindow, &service, &protocol, &server, use_auth, &username, &password, &key, &out_jsonReturn]() {
-
+		[mainWindow, &type, &service, &namedService, &protocol, &server, use_auth, &username, &password, &key, &out_jsonReturn]() {
 			obs_service_t *oldService = obs_frontend_get_streaming_service();
 			OBSDataAutoRelease hotkeyData = obs_hotkeys_save_service(oldService);
 
@@ -947,13 +987,39 @@ void PluginJsHandler::JS_SET_STREAMSETTINGS(const json11::Json &params, std::str
 			obs_data_set_string(settings, "password", password.c_str());
 			obs_data_set_string(settings, "key", key.c_str());
 
-			OBSServiceAutoRelease newService = obs_service_create(service.c_str(), "default_service", settings, hotkeyData);
+			OBSServiceAutoRelease newService = obs_service_create(type.c_str(), "default_service", settings, hotkeyData);
 
 			if (!newService)
+			{
+				out_jsonReturn = Json(Json::object({{"error", "Could not create the " + type + " service"}})).dump();
 				return;
+			}
+
+			// rtmp_common fills this in only once it found the name in services.json
+			if (!namedService.empty() && !obs_data_has_user_value(settings, "multitrack_video_disclaimer"))
+			{
+				out_jsonReturn = Json(Json::object({{"error", "Unknown rtmp_common service: " + namedService}})).dump();
+				return;
+			}
+
+			const bool buildsBefore = ebOutputBuilds(oldService);
 
 			obs_frontend_set_streaming_service(newService);
 			obs_frontend_save_streaming_service();
+
+			if (ebOutputBuilds(newService) != buildsBefore)
+				g_ebOutputsStale = true;
+
+			OBSDataAutoRelease applied = obs_service_get_settings(newService);
+			const char *configUrl = obs_data_get_string(applied, "multitrack_video_configuration_url");
+
+			out_jsonReturn = Json(Json::object({
+						      {"type", obs_service_get_id(newService)},
+						      {"service", obs_data_get_string(applied, "service")},
+						      {"server", obs_data_get_string(applied, "server")},
+						      {"eb_config_url_present", configUrl && *configUrl},
+					      }))
+						 .dump();
 		},
 		Qt::BlockingQueuedConnection);
 }
@@ -5277,6 +5343,17 @@ void PluginJsHandler::JS_GET_CANVAS_DIMENSIONS(const json11::Json &params, std::
 /*static*/
 void PluginJsHandler::handle_obs_frontend_event(obs_frontend_event event, void *data)
 {
+	// Only a profile switch rebuilds the outputs, so only a CHANGING->CHANGED pair clears the flag. Rename and duplicate emit CHANGED alone.
+	if (event == OBS_FRONTEND_EVENT_PROFILE_CHANGING)
+		g_ebProfileSwitching = true;
+	else if (event == OBS_FRONTEND_EVENT_PROFILE_CHANGED)
+	{
+		if (g_ebProfileSwitching)
+			g_ebOutputsStale = false;
+
+		g_ebProfileSwitching = false;
+	}
+
 	// Gate first, so a page reacting to obsLoaded can already create detached sources
 	PluginJsHandler::instance().updateDetachedGate(event);
 	ObsEvents::onFrontendEvent(event, data);
@@ -5325,15 +5402,21 @@ void PluginJsHandler::onWmClose()
 
 	// Destroy CEF widgets before OBS gets to CefShutdown()
 	QMainWindow *mainWindow = (QMainWindow *)obs_frontend_get_main_window();
-	QList<QDockWidget *> docks = mainWindow->findChildren<QDockWidget *>();
-	for (auto *dock : docks)
-	{
-		if (dock->property("isSlabs").isValid())
-		{
-			delete dock->widget();
-			dock->setWidget(nullptr);
-		}
-	}
+
+	QMetaObject::invokeMethod(
+		mainWindow,
+		[mainWindow]() {
+			QList<QDockWidget *> docks = mainWindow->findChildren<QDockWidget *>();
+			for (auto *dock : docks)
+			{
+				if (dock->property("isSlabs").isValid())
+				{
+					delete dock->widget();
+					dock->setWidget(nullptr);
+				}
+			}
+		},
+		Qt::BlockingQueuedConnection);
 }
 
 void PluginJsHandler::saveSlabsBrowserDocks()
@@ -5520,31 +5603,36 @@ void PluginJsHandler::JS_DUALOUTPUT_GET_STATE(const json11::Json &params, std::s
 		for (const std::string &name : dual.sceneNames())
 			scenes.push_back(Json(name));
 
-		// Handing the canvas to the multitrack path does nothing unless the main stream is actually
-		//	using it, and the profile flag alone does not decide that: OBS only builds a multitrack
-		//	output when the service is rtmp_custom or advertises a configuration url. Without that
-		//	second half, a frontend told eb_available would pick the mode, our own rtmp output would
-		//	be stood down, and nothing would carry the vertical canvas at all.
-		bool ebAvailable = false;
+		// eb_available = the live OBS output handler built its multitrack output and that output can get a config:
+		//	a configuration url, or for rtmp_custom an enabled override.
+		bool ebProfileEnabled = false;
+		bool configOverride = false;
 
 		if (config_t *profile = obs_frontend_get_profile_config())
-			ebAvailable = config_get_bool(profile, "Stream1", "EnableMultitrackVideo");
-
-		if (ebAvailable)
 		{
-			// Borrowed, like the other obs_frontend_get_streaming_service() callers here.
-			obs_service_t *service = obs_frontend_get_streaming_service();
-			const char *serviceId = service ? obs_service_get_id(service) : nullptr;
-			bool serviceSupports = serviceId && strcmp(serviceId, "rtmp_custom") == 0;
+			ebProfileEnabled = config_get_bool(profile, "Stream1", "EnableMultitrackVideo");
 
-			if (!serviceSupports && service)
-			{
-				OBSDataAutoRelease settings = obs_service_get_settings(service);
-				const char *url = obs_data_get_string(settings, "multitrack_video_configuration_url");
-				serviceSupports = url && *url;
-			}
+			// OBS stores the override as a {"text": ...} wrapper
+			const char *overrideJson = config_get_string(profile, "Stream1", "MultitrackVideoConfigOverride");
+			OBSDataAutoRelease overrideData = obs_data_create_from_json(overrideJson ? overrideJson : "");
+			const char *overrideText = overrideData ? obs_data_get_string(overrideData, "text") : "";
+			configOverride = config_get_bool(profile, "Stream1", "MultitrackVideoConfigOverrideEnabled") && overrideText && *overrideText;
+		}
 
-			ebAvailable = serviceSupports;
+		bool ebAvailable = false;
+
+		// Borrowed, like the other obs_frontend_get_streaming_service() callers here.
+		if (obs_service_t *service = obs_frontend_get_streaming_service())
+		{
+			const char *serviceId = obs_service_get_id(service);
+			bool isCustom = serviceId && strcmp(serviceId, "rtmp_custom") == 0;
+
+			OBSDataAutoRelease settings = obs_service_get_settings(service);
+			const char *url = obs_data_get_string(settings, "multitrack_video_configuration_url");
+
+			// Before 32.0.1 an rtmp_custom override also needs OBS's multitrack developer mode, which a plugin can't see.
+			bool customServed = configOverride && obs_get_version() >= MAKE_SEMANTIC_VERSION(32, 0, 1);
+			ebAvailable = !g_ebOutputsStale && ebOutputBuilds(service) && (isCustom ? customServed : (url && *url));
 		}
 
 		out_jsonReturn = Json(Json::object({
@@ -5557,6 +5645,7 @@ void PluginJsHandler::JS_DUALOUTPUT_GET_STATE(const json11::Json &params, std::s
 					      {"stream_state", dual.streamState()},
 					      {"output_mode", slDualOutputModeToString(cfg.outputMode)},
 					      {"eb_available", ebAvailable},
+					      {"eb_profile_enabled", ebProfileEnabled},
 					      {"collection_clear_failed", dual.collectionClearFailed()},
 				      }))
 					 .dump();

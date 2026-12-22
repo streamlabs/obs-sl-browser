@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Dbghelp.h>
+#include <cstdio>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -22,6 +23,7 @@ public:
 	void setErrorMsg(const std::string &msg) { m_errorMessage = msg; }
 	void setErrorTitle(const std::string &msg) { m_errorTitle = msg; }
 	void setSentryUri(const std::string &uri) { m_sentryURI = uri; }
+	void setObsRuntimeVersion(const char *version) { m_obsRuntimeVersion = version ? version : ""; }
 	void addLogfilePath(const std::filesystem::path &path) { m_logfilePaths.push_back(path); }
 
 public:
@@ -37,6 +39,7 @@ private:
 	std::string m_uploadTitle;
 	std::string m_uploadMessage;
 	std::string m_sentryURI;
+	std::string m_obsRuntimeVersion;
 	std::vector<std::filesystem::path> m_logfilePaths;
 	LPTOP_LEVEL_EXCEPTION_FILTER m_normalCrashHandler = nullptr;
 
@@ -121,6 +124,38 @@ private:
 		//}
 	}
 
+	static std::string jsonEscape(const std::string &in)
+	{
+		std::string out;
+		for (unsigned char c : in)
+		{
+			if (c == '"' || c == '\\')
+			{
+				out += '\\';
+				out += (char)c;
+			}
+			else if (c < 0x20)
+			{
+				char buf[8];
+				snprintf(buf, sizeof(buf), "\\u%04x", c);
+				out += buf;
+			}
+			else
+				out += (char)c;
+		}
+		return out;
+	}
+
+	static std::string buildSentryJson(const std::string &version, const std::string &runtimeVersion, const std::string &githubRevision, const std::string &revision)
+	{
+		std::string json = "{\"release\":\"" + jsonEscape(version) + "\", \"tags\":{\"gitrev\":\"" + jsonEscape(githubRevision) + "\", \"revision\":\"" + jsonEscape(revision) + "\", \"obs_build_version\":\"" + jsonEscape(version) + "\"";
+
+		if (!runtimeVersion.empty())
+			json += ", \"obs_runtime_version\":\"" + jsonEscape(runtimeVersion) + "\"";
+
+		return json + "}}";
+	}
+
 	static void sendReportToSentry(const std::vector<std::filesystem::path> &logfiles, const std::filesystem::path &minidump_path, const std::string &uri)
 	{
 		DWORD httpCode = 0;
@@ -193,7 +228,7 @@ private:
 		// Construct tags payload
 		payload += "Content-Disposition: form-data; name=\"sentry\"\r\n";
 		payload += "\r\n";
-		payload += "{\"release\":\"" + version + "\", \"tags\":{\"gitrev\":\"" + githubRevision + "\", \"revision\":\"" + revision + "\"}}\r\n";
+		payload += buildSentryJson(version, instance().m_obsRuntimeVersion, githubRevision, revision) + "\r\n";
 		payload += "--BOUNDARY--\r\n";
 
 
