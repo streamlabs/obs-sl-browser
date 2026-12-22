@@ -967,6 +967,77 @@
     });
   });
 
+  test("getState reports the multitrack mirror and the main stream attempt", function () {
+    return call("dualoutput_getState").then(function (s) {
+      checkOk(s, "getState");
+      ["eb_will_attempt", "eb_needs_rebuild", "eb_canvas_claimed", "vertical_in_main_stream"].forEach(function (k) {
+        check(typeof s[k] === "boolean", k + " is " + typeof s[k]);
+      });
+      check(s.main_stream === "idle", "main_stream was " + s.main_stream + " with nothing streaming");
+      check(s.vertical_in_main_stream === false, "vertical_in_main_stream was set with nothing streaming");
+    });
+  });
+
+  test("obs_set_stream_settings reports the multitrack mirror", function () {
+    return call("obs_set_stream_settings", "rtmp_custom", "RTMP", "rtmp://127.0.0.1/slt-svc", false, "", "", "mirror-key").then(function (r) {
+      checkOk(r, "obs_set_stream_settings rtmp_custom");
+      check(typeof r.eb_will_attempt === "boolean", "eb_will_attempt is " + typeof r.eb_will_attempt);
+      check(typeof r.eb_needs_rebuild === "boolean", "eb_needs_rebuild is " + typeof r.eb_needs_rebuild);
+    });
+  });
+
+  /* The claim is the profile's MultitrackExtraCanvas, which only the mode and the enabled flag move. */
+  test("eb_canvas_claimed follows the output mode and the enabled flag", function (ctx) {
+    function claimed() {
+      return call("dualoutput_getState").then(function (s) {
+        checkOk(s, "getState");
+        return s.eb_canvas_claimed;
+      });
+    }
+
+    return call("dualoutput_getState").then(function (s0) {
+      checkOk(s0, "getState");
+      if (typeof ctx.enabledBefore !== "boolean") ctx.enabledBefore = s0.enabled;
+      if (!ctx.modeBefore) ctx.modeBefore = s0.output_mode;
+      return call("dualoutput_setOutputMode", "rtmp");
+    }).then(function (r) {
+      checkOk(r, "setOutputMode(rtmp)");
+      return claimed();
+    }).then(function (c) {
+      check(c === false, "claimed in rtmp mode");
+      return call("dualoutput_setOutputMode", "enhanced_broadcasting");
+    }).then(function (r) {
+      checkOk(r, "setOutputMode(eb)");
+      return claimed();
+    }).then(function (c) {
+      check(c === true, "not claimed in enhanced_broadcasting mode");
+      return call("dualoutput_setOutputMode", "rtmp");
+    }).then(function (r) {
+      checkOk(r, "setOutputMode(rtmp) again");
+      return claimed();
+    }).then(function (c) {
+      check(c === false, "still claimed after going back to rtmp");
+      return call("dualoutput_setOutputMode", "enhanced_broadcasting");
+    }).then(function (r) {
+      checkOk(r, "setOutputMode(eb) again");
+      return call("dualoutput_setEnabled", false);
+    }).then(function (r) {
+      checkOk(r, "setEnabled(false)");
+      return claimed();
+    }).then(function (c) {
+      check(c === false, "still claimed while disabled");
+      return call("dualoutput_setEnabled", true);
+    }).then(function (r) {
+      checkOk(r, "setEnabled(true)");
+      return claimed();
+    }).then(function (c) {
+      check(c === true, "not re-claimed when re-enabled in enhanced_broadcasting mode");
+      return call("dualoutput_setOutputMode", "rtmp");
+    }).then(function (r) {
+      checkOk(r, "setOutputMode(rtmp) at the end");
+    });
+  });
+
   /* ----------------------------------------------------------- cleanup --- */
 
   /* Resolves true once the output reports idle, false if the budget runs out. Cleanup carries on
