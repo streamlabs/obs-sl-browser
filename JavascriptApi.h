@@ -634,6 +634,7 @@ public:
 			//	'eb_available' reports whether the main stream is using OBS multitrack, without which
 			//		"enhanced_broadcasting" mode has nothing to attach to. It follows the running OBS version's rule (32.0.1+: the profile flag and
 			//		either a service advertising a configuration url or an rtmp_custom service with a non-empty enabled config override;
+			//		false after obs_set_stream_settings flips whether OBS builds multitrack, until the profile reloads (OBS builds it once per profile load);
 			//		32.0.0 and 31.1.x: rtmp_custom never counts; 31.1.x: a never-touched flag counts as on for a service with a configuration url).
 			//	'eb_profile_enabled' is the raw profile flag. It is read when OBS builds its outputs, so changing it takes effect after a restart or settings Apply.
 			{"dualoutput_getState", JS_DUALOUTPUT_GET_STATE},

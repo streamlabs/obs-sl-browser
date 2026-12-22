@@ -170,14 +170,14 @@ export default {
 		await r.step("with the profile flag off, a Twitch service is not eb_available", () => expectEb(TWITCH, false, false));
 
 		let restarted = await r.step("OBS restarts with Enhanced Broadcasting on and the config override off", () =>
-			restartWithKeys({ EnableMultitrackVideo: "true", MultitrackVideoConfigOverrideEnabled: "false", MultitrackVideoConfigOverride: "{}" }));
+			restartWithKeys({ EnableMultitrackVideo: "true", MultitrackVideoConfigOverrideEnabled: "false", MultitrackVideoConfigOverride: '{"text":""}' }));
 
 		if (restarted.status === "pass") {
 			await r.step("with the flag on, a Twitch service is eb_available", () => expectEb(TWITCH, true, true));
 			await r.step("with the flag on, rtmp_custom without an enabled override is not eb_available", () => expectEb(CUSTOM, false, true));
 
 			restarted = await r.step("OBS restarts with the config override on", () =>
-				restartWithKeys({ EnableMultitrackVideo: "true", MultitrackVideoConfigOverrideEnabled: "true", MultitrackVideoConfigOverride: "{}" }));
+				restartWithKeys({ EnableMultitrackVideo: "true", MultitrackVideoConfigOverrideEnabled: "true", MultitrackVideoConfigOverride: '{"text":"slt-override"}' }));
 
 			if (restarted.status === "pass") {
 				await r.step("rtmp_custom with an enabled override is eb_available", () => expectEb(CUSTOM, true, true));
