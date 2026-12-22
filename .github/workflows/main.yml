@@ -42,6 +42,13 @@ jobs:
           name: unsigned_dir
           path: ${{ github.workspace }}/unsigned_dir
 
+  obs_symbols:
+    name: OBS Symbols
+    uses: ./.github/workflows/obs_symbols.yml
+    with:
+      obs_version: ${{ github.ref_name }}
+    secrets: inherit
+
   sign_binaries:
     name: Sign Binaries
     runs-on: signing

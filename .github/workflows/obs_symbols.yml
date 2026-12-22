@@ -1,30 +1,31 @@
 name: 'OBS Symbols'
 
 on:
+  workflow_call:
+    inputs:
+      obs_version:
+        description: 'OBS release tag whose symbols to upload'
+        required: true
+        type: string
   workflow_dispatch:
+    inputs:
+      obs_version:
+        description: 'OBS release tag whose symbols to upload'
+        required: true
+        type: string
 
-env:
-  AWS_SYMB_ACCESS_KEY_ID: ${{ secrets.AWS_SYMB_ACCESS_KEY_ID }}
-  AWS_SYMB_SECRET_ACCESS_KEY: ${{ secrets.AWS_SYMB_SECRET_ACCESS_KEY }}
-    
 jobs:
-  win64:
-    name: 'Windows 64-bit'
+  upload:
+    name: 'Upload OBS symbols'
     runs-on: windows-2022
     env:
-      OS_TAG: "win64"
-      ReleaseName: release
-      ReleaseConfig: RelWithDebInfo
+      AWS_SYMB_ACCESS_KEY_ID: ${{ secrets.AWS_SYMB_ACCESS_KEY_ID }}
+      AWS_SYMB_SECRET_ACCESS_KEY: ${{ secrets.AWS_SYMB_SECRET_ACCESS_KEY }}
+      OBS_VERSION: ${{ inputs.obs_version }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v2
-         
-      - name: Run obs symbol 30.1.0
-        run: powershell -File ./ci/obs_symbols.ps1 "${{ github.workspace }}" "https://github.com/obsproject/obs-studio/releases/download/30.1.0/OBS-Studio-30.1.zip"
-         
-      - name: Run obs symbol 30.1.1
-        run: powershell -File ./ci/obs_symbols.ps1 "${{ github.workspace }}" "https://github.com/obsproject/obs-studio/releases/download/30.1.1/OBS-Studio-30.1.1.zip"
-         
-      - name: Run obs symbol 30.1.2
-        run: powershell -File ./ci/obs_symbols.ps1 "${{ github.workspace }}" "https://github.com/obsproject/obs-studio/releases/download/30.1.2/OBS-Studio-30.1.2.zip"
-         
+        uses: actions/checkout@v4
+
+      - name: Upload OBS symbols
+        shell: powershell
+        run: ./CI/obs_symbols.ps1 -ObsVersion $env:OBS_VERSION

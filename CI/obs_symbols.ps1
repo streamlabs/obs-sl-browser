@@ -1,49 +1,137 @@
 param(
-    [string]$github_workspace,
-    [string]$downloadURL
+    [Parameter(Mandatory = $true)]
+    [ValidatePattern('^[0-9A-Za-z][0-9A-Za-z.\-]*$')]
+    [string]$ObsVersion,
+
+    # Download and extract only; skip the store lookup, symsrv-scripts and the upload
+    [switch]$DryRun
 )
 
-# We start inside obs-sl-browser folder, move up to make room for cloning OBS and moving obs-sl-browser into it
-cd ..\
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 
-# Download the zip at downloadURL, make a folder called 'obs', move the zip in there, unzip it in there and then remove the zip file
-$obsFolder = "obs"
-$zipFile = "obs-studio.zip"
+$symsrvTag = 'v1.3.0'
+$bucket = 'slobs-symbol.streamlabs.com'
+$region = 'us-east-2'
+$manifestKey = "manifests/obs-studio/$ObsVersion.txt"
+$releaseUrl = "https://github.com/obsproject/obs-studio/releases/download/$ObsVersion"
+$maxAttempts = 3
 
-# Create the folder if it doesn't exist
-if (-not (Test-Path -Path $obsFolder)) {
-    New-Item -ItemType Directory -Path $obsFolder
+function Invoke-WithRetry {
+    param(
+        [scriptblock]$Action,
+        [string]$Description
+    )
+
+    for ($attempt = 1; ; $attempt++) {
+        try {
+            return & $Action
+        }
+        catch {
+            if ($attempt -ge $maxAttempts) {
+                throw "$Description failed after $attempt attempts: $($_.Exception.Message)"
+            }
+            Write-Warning "$Description failed (attempt $attempt of ${maxAttempts}): $($_.Exception.Message)"
+            Start-Sleep -Seconds (10 * $attempt)
+        }
+    }
 }
 
-# Change directory to 'obs'
-cd $obsFolder
+function Save-ObsAsset {
+    param([string]$Name, [string]$Destination)
 
-# Use Invoke-WebRequest to download the file
-Write-Output "Downloading ${downloadURL}"
-Invoke-WebRequest -Uri $downloadURL -OutFile $zipFile
+    $url = "$releaseUrl/$Name"
+    Write-Output "Downloading $url"
+    Invoke-WithRetry -Description "Download of $Name" -Action {
+        try {
+            Invoke-WebRequest -Uri $url -OutFile $Destination -UseBasicParsing
+        }
+        catch {
+            if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 404) {
+                # Not transient: OBS did not publish this asset for this version
+                $script:maxAttempts = 1
+                throw "OBS release $ObsVersion has no asset $Name ($url)"
+            }
+            throw
+        }
+    } | Out-Null
+}
 
-# Unzip the file
-Expand-Archive -LiteralPath $zipFile -DestinationPath "."
+# Skip all the work when an earlier run already uploaded this OBS version. symsrv-scripts writes this
+# manifest only after every symbol file has been copied to the bucket.
+# The manifest is public-read and the bucket denies ListBucket, so a missing key answers 403, not 404.
+if (-not $DryRun) {
+    $manifestUrl = "https://s3.$region.amazonaws.com/$bucket/$manifestKey"
+    $manifestStatus = 0
+    try {
+        $manifestStatus = [int](Invoke-WebRequest -Uri $manifestUrl -Method Head -UseBasicParsing).StatusCode
+    }
+    catch {
+        if ($_.Exception.Response) { $manifestStatus = [int]$_.Exception.Response.StatusCode }
+    }
+    if ($manifestStatus -eq 200) {
+        Write-Output "OBS $ObsVersion symbols already uploaded ($manifestKey exists), nothing to do."
+        exit 0
+    }
+    Write-Output "No manifest for OBS $ObsVersion (HTTP $manifestStatus), uploading symbols."
+}
 
-# Remove the zip file after extraction
-Remove-Item -Path $zipFile
+$scratchRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
+$workDir = Join-Path $scratchRoot "obs-symbols-$PID"
+New-Item -ItemType Directory -Path $workDir | Out-Null
 
-# Change directory back to the original script location
-cd ..\
+try {
+    $pdbZip = Join-Path $workDir 'pdbs.zip'
+    $binZip = Join-Path $workDir 'bins.zip'
+    $pdbDir = Join-Path $workDir 'pdbs'
+    $binDir = Join-Path $workDir 'bins'
 
-# Clone symbol scripts
-git clone --recursive --branch "no-http-source" https://github.com/streamlabs/symsrv-scripts.git
+    Save-ObsAsset -Name "OBS-Studio-$ObsVersion-Windows-x64-PDBs.zip" -Destination $pdbZip
+    Save-ObsAsset -Name "OBS-Studio-$ObsVersion-Windows-x64.zip" -Destination $binZip
 
-# Run symbols
-cd symsrv-scripts
-.\main.ps1 -localSourceDir "${github_workspace}\..\${obsFolder}"
+    Expand-Archive -LiteralPath $pdbZip -DestinationPath $pdbDir
+    Expand-Archive -LiteralPath $binZip -DestinationPath $binDir
+    Remove-Item -LiteralPath $pdbZip, $binZip -Force
 
-# Cleanup
-cd ..\
-Remove-Item -Path "symsrv-scripts" -Recurse -Force
-Remove-Item -Path "${github_workspace}\..\${obsFolder}" -Recurse -Force
+    # Checkout path of OBS's own CI, recorded in its PDBs. The indexer matches source paths by prefix
+    # only, so the sources do not need to be checked out.
+    $sourceRoot = 'D:\a\obs-studio\obs-studio'
 
+    $symsrvDir = Join-Path $workDir 'symsrv-scripts'
+    $mainArgs = @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $symsrvDir 'main.ps1'),
+        '-localSourceDir', $sourceRoot,
+        '-repo_userId', 'obsproject',
+        '-repo_name', 'obs-studio',
+        '-repo_branch', $ObsVersion,
+        '-pdbPaths', $pdbDir,
+        '-binPaths', $binDir
+    )
 
-if ($LastExitCode -ne 0) {
-    throw "Symbol processing script exited with error code ${LastExitCode}"
+    if ($DryRun) {
+        Write-Output "DryRun: would clone symsrv-scripts $symsrvTag and run: powershell.exe $($mainArgs -join ' ')"
+        Write-Output "PDBs: $((Get-ChildItem -LiteralPath $pdbDir -Recurse -Filter *.pdb -File | Measure-Object).Count), PEs: $((Get-ChildItem -LiteralPath $binDir -Recurse -File | Where-Object { $_.Extension -in '.exe', '.dll', '.node' } | Measure-Object).Count)"
+        return
+    }
+
+    Invoke-WithRetry -Description 'Clone of symsrv-scripts' -Action {
+        if (Test-Path -LiteralPath $symsrvDir) { Remove-Item -LiteralPath $symsrvDir -Recurse -Force }
+        git clone --depth 1 --branch $symsrvTag https://github.com/streamlabs/symsrv-scripts.git $symsrvDir
+        if ($LASTEXITCODE -ne 0) { throw "git clone exited with code $LASTEXITCODE" }
+    } | Out-Null
+
+    # Safe to repeat: symsrv-scripts skips files the store already has
+    Push-Location $symsrvDir
+    try {
+        Invoke-WithRetry -Description 'Symbol upload' -Action {
+            & powershell.exe @mainArgs
+            if ($LASTEXITCODE -ne 0) { throw "main.ps1 exited with code $LASTEXITCODE" }
+        } | Out-Null
+    }
+    finally {
+        Pop-Location
+    }
+}
+finally {
+    Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
 }

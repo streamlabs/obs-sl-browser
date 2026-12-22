@@ -145,29 +145,42 @@ $currentDirFullPath = (Get-Location).Path
 
 # Clone symbols store scripts
 Write-Output "-- Symbols"
-git clone --recursive --branch "no-http-source" https://github.com/streamlabs/symsrv-scripts.git
+git clone --depth 1 --branch "v1.3.0" https://github.com/streamlabs/symsrv-scripts.git
+if ($LASTEXITCODE -ne 0) {
+    throw "Cloning symsrv-scripts failed with exit code $LASTEXITCODE"
+}
 
 # Run symbols (re-try for 5 minutes)
 cd symsrv-scripts
 $startTime = Get-Date
 $maxDuration = New-TimeSpan -Minutes 5
 
-# Last error code initialized to a non-zero value
-$lastExitCode = 1
+# Initialized to a non-zero value
+$symbolExitCode = 1
 
-while ((Get-Date) - $startTime -lt $maxDuration -and $lastExitCode -ne 0) {
-    .\main.ps1 -localSourceDir "${currentDirFullPath}\${revision}\build_x64\plugins\obs-sl-browser\RelWithDebInfo"
+while ($symbolExitCode -ne 0) {
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\main.ps1 `
+        -localSourceDir "${currentDirFullPath}\${revision}\plugins\obs-sl-browser" `
+        -repo_userId "streamlabs" `
+        -repo_name "obs-sl-browser" `
+        -repo_branch $revision `
+        -pdbPaths $buildOutputDir `
+        -binPaths $buildOutputDir
+    $symbolExitCode = $LASTEXITCODE
 
-    # Update the last exit code
-    $lastExitCode = $LastExitCode
+    if ($symbolExitCode -ne 0) {
+        if (((Get-Date) - $startTime) -ge $maxDuration) {
+            break
+        }
 
-    # Add a delay between retries
-    Start-Sleep -Seconds 10
+        # Add a delay between retries
+        Start-Sleep -Seconds 10
+    }
 }
 
 # Check if the last exit code is non-zero and throw the error
-if ($lastExitCode -ne 0) {
-    throw "Symbol processing script exited with error code $lastExitCode"
+if ($symbolExitCode -ne 0) {
+    throw "Symbol processing script exited with error code $symbolExitCode"
 }
 
 # Copy the built artifacts to the workspace for upload
