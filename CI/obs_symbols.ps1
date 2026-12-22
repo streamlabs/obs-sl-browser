@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory = $true)]
+    # Defaults to the obs.ver of this checkout
     [ValidatePattern('^[0-9A-Za-z][0-9A-Za-z.\-]*$')]
     [string]$ObsVersion,
 
@@ -9,6 +9,13 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+
+if (-not $ObsVersion) {
+    $ObsVersion = (Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\obs.ver') -Raw).Trim()
+    if ($ObsVersion -notmatch '^[0-9A-Za-z][0-9A-Za-z.\-]*$') {
+        throw "Invalid OBS version '$ObsVersion' in obs.ver"
+    }
+}
 
 $symsrvTag = 'v1.3.0'
 $bucket = 'slobs-symbol.streamlabs.com'
@@ -76,6 +83,7 @@ if (-not $DryRun) {
     Write-Output "No manifest for OBS $ObsVersion (HTTP $manifestStatus), uploading symbols."
 }
 
+$sourceRootCreated = $false
 $scratchRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
 $workDir = Join-Path $scratchRoot "obs-symbols-$PID"
 New-Item -ItemType Directory -Path $workDir | Out-Null
@@ -93,10 +101,12 @@ try {
     Expand-Archive -LiteralPath $binZip -DestinationPath $binDir
     Remove-Item -LiteralPath $pdbZip, $binZip -Force
 
-    # Checkout path of OBS's own CI, recorded in its PDBs. The indexer matches source paths by prefix
-    # only, so the sources do not need to be checked out.
+    # Checkout path of OBS's own CI, recorded in its PDBs. The indexer only indexes sources that exist there.
     $sourceRoot = 'D:\a\obs-studio\obs-studio'
-
+    $cloneArgs = @(
+        'clone', '--depth', '1', '--branch', $ObsVersion, '--recurse-submodules', '--shallow-submodules',
+        'https://github.com/obsproject/obs-studio.git', $sourceRoot
+    )
     $symsrvDir = Join-Path $workDir 'symsrv-scripts'
     $mainArgs = @(
         '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $symsrvDir 'main.ps1'),
@@ -109,11 +119,21 @@ try {
     )
 
     if ($DryRun) {
+        Write-Output "DryRun: would run: git $($cloneArgs -join ' ')"
         Write-Output "DryRun: would clone symsrv-scripts $symsrvTag and run: powershell.exe $($mainArgs -join ' ')"
         Write-Output "PDBs: $((Get-ChildItem -LiteralPath $pdbDir -Recurse -Filter *.pdb -File | Measure-Object).Count), PEs: $((Get-ChildItem -LiteralPath $binDir -Recurse -File | Where-Object { $_.Extension -in '.exe', '.dll', '.node' } | Measure-Object).Count)"
         return
     }
 
+    if (Test-Path -LiteralPath $sourceRoot) {
+        throw "$sourceRoot already exists, refusing to use it for the OBS sources"
+    }
+    $sourceRootCreated = $true
+    Invoke-WithRetry -Description 'Clone of obs-studio' -Action {
+        if (Test-Path -LiteralPath $sourceRoot) { Remove-Item -LiteralPath $sourceRoot -Recurse -Force }
+        git @cloneArgs
+        if ($LASTEXITCODE -ne 0) { throw "git clone exited with code $LASTEXITCODE" }
+    } | Out-Null
     Invoke-WithRetry -Description 'Clone of symsrv-scripts' -Action {
         if (Test-Path -LiteralPath $symsrvDir) { Remove-Item -LiteralPath $symsrvDir -Recurse -Force }
         git clone --depth 1 --branch $symsrvTag https://github.com/streamlabs/symsrv-scripts.git $symsrvDir
@@ -134,4 +154,7 @@ try {
 }
 finally {
     Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
+    if ($sourceRootCreated) {
+        Remove-Item -LiteralPath $sourceRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }

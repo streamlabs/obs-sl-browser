@@ -4,14 +4,14 @@ on:
   workflow_call:
     inputs:
       obs_version:
-        description: 'OBS release tag whose symbols to upload'
-        required: true
+        description: 'OBS release tag whose symbols to upload (default: obs.ver of the selected ref)'
+        required: false
         type: string
   workflow_dispatch:
     inputs:
       obs_version:
-        description: 'OBS release tag whose symbols to upload'
-        required: true
+        description: 'OBS release tag whose symbols to upload (default: obs.ver of the selected ref)'
+        required: false
         type: string
 
 jobs:
@@ -28,4 +28,5 @@ jobs:
 
       - name: Upload OBS symbols
         shell: powershell
-        run: ./CI/obs_symbols.ps1 -ObsVersion $env:OBS_VERSION
+        run: |
+          if ($env:OBS_VERSION) { ./CI/obs_symbols.ps1 -ObsVersion $env:OBS_VERSION } else { ./CI/obs_symbols.ps1 }

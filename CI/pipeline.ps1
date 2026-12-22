@@ -143,45 +143,13 @@ foreach ($file in $requiredFiles) {
 cd ..\
 $currentDirFullPath = (Get-Location).Path
 
-# Clone symbols store scripts
-Write-Output "-- Symbols"
-git clone --depth 1 --branch "v1.3.0" https://github.com/streamlabs/symsrv-scripts.git
-if ($LASTEXITCODE -ne 0) {
-    throw "Cloning symsrv-scripts failed with exit code $LASTEXITCODE"
+# Symbols are uploaded by a separate job (CI/plugin_symbols.ps1) from this folder
+$symbolsPath = Join-Path $github_workspace "symbols_dir"
+if (Test-Path $symbolsPath) {
+    Remove-Item $symbolsPath -Recurse -Force
 }
-
-# Run symbols (re-try for 5 minutes)
-cd symsrv-scripts
-$startTime = Get-Date
-$maxDuration = New-TimeSpan -Minutes 5
-
-# Initialized to a non-zero value
-$symbolExitCode = 1
-
-while ($symbolExitCode -ne 0) {
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\main.ps1 `
-        -localSourceDir "${currentDirFullPath}\${revision}\plugins\obs-sl-browser" `
-        -repo_userId "streamlabs" `
-        -repo_name "obs-sl-browser" `
-        -repo_branch $revision `
-        -pdbPaths $buildOutputDir `
-        -binPaths $buildOutputDir
-    $symbolExitCode = $LASTEXITCODE
-
-    if ($symbolExitCode -ne 0) {
-        if (((Get-Date) - $startTime) -ge $maxDuration) {
-            break
-        }
-
-        # Add a delay between retries
-        Start-Sleep -Seconds 10
-    }
-}
-
-# Check if the last exit code is non-zero and throw the error
-if ($symbolExitCode -ne 0) {
-    throw "Symbol processing script exited with error code $symbolExitCode"
-}
+New-Item -ItemType Directory -Path $symbolsPath | Out-Null
+Get-ChildItem -LiteralPath $buildOutputDir -File | Where-Object { $_.Extension -in @('.pdb', '.exe', '.dll') } | Copy-Item -Destination $symbolsPath
 
 # Copy the built artifacts to the workspace for upload
 $artifactPath = Join-Path $github_workspace "unsigned_dir"
