@@ -59,6 +59,31 @@
 
 using namespace json11;
 
+namespace
+{
+// Unlike QObject::findChildren, skips the nullptr slots a parent leaves in its children list while deleting them.
+template<typename T> void collectDescendants(const QObject *parent, QList<T> &out)
+{
+	for (QObject *child : parent->children())
+	{
+		if (!child)
+			continue;
+
+		if (T match = qobject_cast<T>(child))
+			out.append(match);
+
+		collectDescendants(child, out);
+	}
+}
+
+template<typename T> QList<T> findDescendants(const QObject *parent)
+{
+	QList<T> out;
+	collectDescendants(parent, out);
+	return out;
+}
+}
+
 /**
 * Canvas targeting
 *
@@ -184,7 +209,7 @@ QDockWidget* PluginJsHandler::findDock(const std::string &objectName)
 	QMainWindow* mainWindow = (QMainWindow *)obs_frontend_get_main_window();
 
 	// Note: Be careful about when and where this is called per thread safety with qt
-	QList<QDockWidget *> docks = mainWindow->findChildren<QDockWidget *>();
+	QList<QDockWidget *> docks = findDescendants<QDockWidget *>(mainWindow);
 	foreach(QDockWidget * dock, docks)
 	{
 		if (dock->objectName().toStdString() == objectName)
@@ -550,14 +575,14 @@ void PluginJsHandler::JS_QT_GET_COOKIE_VALUE(const json11::Json &params, std::st
 	QMetaObject::invokeMethod(
 		mainWindow,
 		[mainWindow, &mgr, &class_name, cookie_name]() {
-			for (auto *w : mainWindow->findChildren<QWidget *>())
+			for (auto *w : findDescendants<QWidget *>(mainWindow))
 			{
 				if (std::string(w->metaObject()->className()) != class_name)
 					continue;
 
 				QCefWidgetInternal *cefWidget = nullptr;
 
-				for (auto *child : w->findChildren<QWidget *>())
+				for (auto *child : findDescendants<QWidget *>(w))
 				{
 					if (std::string(child->metaObject()->className()) == "QCefWidgetInternal")
 					{
@@ -877,7 +902,7 @@ void PluginJsHandler::JS_QUERY_DOCKS(const Json &params, std::string &out_jsonRe
 		[mainWindow, &out_jsonReturn]() {
 			std::vector<Json> dockInfo;
 
-			QList<QDockWidget *> docks = mainWindow->findChildren<QDockWidget *>();
+			QList<QDockWidget *> docks = findDescendants<QDockWidget *>(mainWindow);
 			foreach(QDockWidget * dock, docks)
 			{
 				bool isSlabs = false;
@@ -939,7 +964,7 @@ void PluginJsHandler::JS_DOCK_SWAP(const Json &params, std::string &out_jsonRetu
 			QDockWidget *dock1 = nullptr;
 			QDockWidget *dock2 = nullptr;
 
-			QList<QDockWidget *> docks = mainWindow->findChildren<QDockWidget *>();
+			QList<QDockWidget *> docks = findDescendants<QDockWidget *>(mainWindow);
 			foreach(QDockWidget * dock, docks)
 			{
 				if (dock->objectName().toStdString() == objectName1)
@@ -1011,7 +1036,7 @@ void PluginJsHandler::JS_DOCK_SETAREA(const Json &params, std::string &out_jsonR
 		mainWindow,
 		[mainWindow, objectName, areaMask, &out_jsonReturn]() {
 			// Find the panel by name (assuming the name is stored as a property)
-			QList<QDockWidget *> docks = mainWindow->findChildren<QDockWidget *>();
+			QList<QDockWidget *> docks = findDescendants<QDockWidget *>(mainWindow);
 			foreach(QDockWidget * dock, docks)
 			{
 				if (dock->objectName().toStdString() == objectName)
@@ -1239,7 +1264,7 @@ void PluginJsHandler::JS_TOGGLE_DOCK_VISIBILITY(const Json &params, std::string 
 	QMetaObject::invokeMethod(
 		mainWindow,
 		[mainWindow, visible, objectName, &out_jsonReturn]() {
-			QList<QDockWidget *> docks = mainWindow->findChildren<QDockWidget *>();
+			QList<QDockWidget *> docks = findDescendants<QDockWidget *>(mainWindow);
 			foreach(QDockWidget * dock, docks)
 			{
 				if (dock->objectName().toStdString() == objectName)
@@ -1270,7 +1295,7 @@ void PluginJsHandler::JS_DOCK_SETTITLE(const json11::Json &params, std::string &
 	QMetaObject::invokeMethod(
 		mainWindow,
 		[mainWindow, newTitle, objectName, &out_jsonReturn]() {
-			QList<QDockWidget *> docks = mainWindow->findChildren<QDockWidget *>();
+			QList<QDockWidget *> docks = findDescendants<QDockWidget *>(mainWindow);
 			foreach(QDockWidget * dock, docks)
 			{
 				if (dock->objectName().toStdString() == objectName)
@@ -1617,7 +1642,7 @@ void PluginJsHandler::JS_OBS_REMOVE_TRANSITION(const json11::Json &params, std::
 			}
 						
 			// TODO: OBS needs frontend support for this, I'm looking for their transitions widget and manipulating it here with duplicated code from the UI
-			QList<QWidget *> allWidgets = mainWindow->findChildren<QWidget *>();
+			QList<QWidget *> allWidgets = findDescendants<QWidget *>(mainWindow);
 			foreach(QWidget * widget, allWidgets)
 			{
 				if (widget->objectName().toStdString() == "transitions")
@@ -1679,7 +1704,7 @@ void PluginJsHandler::JS_OBS_ADD_TRANSITION(const json11::Json& params, std::str
 			}
 
 			// TODO: OBS needs frontend support for this, I'm looking for their transitions widget and manipulating it here with duplicated code from the UI
-			QList<QWidget *> allWidgets = mainWindow->findChildren<QWidget *>();
+			QList<QWidget *> allWidgets = findDescendants<QWidget *>(mainWindow);
 			foreach(QWidget * widget, allWidgets)
 			{
 				if (widget->objectName().toStdString() == "transitions")
@@ -4497,7 +4522,7 @@ void PluginJsHandler::onWmClose()
 	QMetaObject::invokeMethod(
 		mainWindow,
 		[mainWindow]() {
-			QList<QDockWidget *> docks = mainWindow->findChildren<QDockWidget *>();
+			QList<QDockWidget *> docks = findDescendants<QDockWidget *>(mainWindow);
 			for (auto *dock : docks)
 			{
 				if (dock->property("isSlabs").isValid())
@@ -4519,7 +4544,7 @@ void PluginJsHandler::saveSlabsBrowserDocks()
 		[mainWindow, this]() {
 			Json::array jarray;
 			QMainWindow *mainWindow = (QMainWindow *)obs_frontend_get_main_window();
-			QList<QDockWidget *> docks = mainWindow->findChildren<QDockWidget *>();
+			QList<QDockWidget *> docks = findDescendants<QDockWidget *>(mainWindow);
 
 			foreach(QDockWidget * dock, docks)
 			{
