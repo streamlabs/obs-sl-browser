@@ -208,6 +208,10 @@ QDockWidget* PluginJsHandler::findDock(const std::string &objectName)
 {
 	QMainWindow* mainWindow = (QMainWindow *)obs_frontend_get_main_window();
 
+	// Null once OBS has torn down the frontend API at shutdown, while queued calls can still run.
+	if (!mainWindow)
+		return nullptr;
+
 	// Note: Be careful about when and where this is called per thread safety with qt
 	QList<QDockWidget *> docks = findDescendants<QDockWidget *>(mainWindow);
 	foreach(QDockWidget * dock, docks)
@@ -4543,7 +4547,6 @@ void PluginJsHandler::saveSlabsBrowserDocks()
 		mainWindow,
 		[mainWindow, this]() {
 			Json::array jarray;
-			QMainWindow *mainWindow = (QMainWindow *)obs_frontend_get_main_window();
 			QList<QDockWidget *> docks = findDescendants<QDockWidget *>(mainWindow);
 
 			foreach(QDockWidget * dock, docks)
