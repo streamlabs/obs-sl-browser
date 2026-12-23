@@ -5,6 +5,8 @@
 #include <QCloseEvent>
 #include <QCoreApplication>
 #include <QVBoxLayout>
+#include <include/base/cef_callback.h>
+#include <include/wrapper/cef_closure_task.h>
 #include <iostream>
 
 SlBrowserWidget::SlBrowserWidget()
@@ -28,38 +30,24 @@ void SlBrowserWidget::closeEvent(QCloseEvent *event) /*override*/
 	if (SlBrowser::instance().m_allowHideBrowser)
 		setHidden(true);
 
-	SlBrowser::instance().saveHiddenState(SlBrowser::instance().m_widget->isHidden());
+	SlBrowser::instance().saveHiddenState(isHidden());
 }
 
 void SlBrowserWidget::resizeEvent(QResizeEvent *event) /*override*/
 {
 	QWidget::resizeEvent(event);
 
-	if (SlBrowser::instance().m_browser != nullptr)
-	{
-		QSize size = this->size() * devicePixelRatioF();
-
-		class BrowserTask : public CefTask
-		{
-		public:
-			std::function<void()> task;
-			inline BrowserTask(std::function<void()> task_) : task(task_) {}
-			void Execute() override { task(); }
-			IMPLEMENT_REFCOUNTING(BrowserTask);
-		};
-
-		auto QueueCEFTask = [](std::function<void()> task) { return CefPostTask(TID_UI, CefRefPtr<BrowserTask>(new BrowserTask(task))); };
-
-		QueueCEFTask([this, size]() {
-			CefWindowHandle handle = SlBrowser::instance().m_browser->GetHost()->GetWindowHandle();
-
-			if (!handle)
-				return;
-
-			::SetWindowPos((HWND)handle, nullptr, 0, 0, size.width(), size.height(), SWP_NOMOVE | SWP_NOOWNERZORDER | SWP_NOZORDER);
-			::SendMessage((HWND)handle, WM_SIZE, 0, MAKELPARAM(size.width(), size.height()));
-		});
-	}
+	QSize pixelSize = size() * devicePixelRatioF();
+	CefPostTask(TID_UI, base::BindOnce([](int width, int height) {
+		auto browser = SlBrowser::instance().m_browser;
+		if (!browser)
+			return;
+		CefWindowHandle handle = browser->GetHost()->GetWindowHandle();
+		if (!handle)
+			return;
+		::SetWindowPos(handle, nullptr, 0, 0, width, height, SWP_NOMOVE | SWP_NOOWNERZORDER | SWP_NOZORDER);
+		::SendMessage(handle, WM_SIZE, 0, MAKELPARAM(width, height));
+	}, pixelSize.width(), pixelSize.height()));
 }
 
 void SlBrowserWidget::showEvent(QShowEvent *event)

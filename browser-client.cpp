@@ -2,13 +2,14 @@
 #include "base64/base64.hpp"
 #include "json11/json11.hpp"
 
-#include <QApplication>
-#include <QThread>
+#include <QCursor>
 #include <QToolTip>
+#include <include/base/cef_callback.h>
+#include <include/wrapper/cef_closure_task.h>
+#include <utility>
 #include "GrpcBrowser.h"
 #include "JavascriptApi.h"
 #include "SlBrowser.h"
-#include "WindowsFunctions.h"
 
 #include <json11/json11.hpp>
 
@@ -198,7 +199,19 @@ CefRefPtr<CefBrowser> BrowserClient::PopCallback(const int functionId)
 	return nullptr;
 }
 
-bool BrowserClient::OnProcessMessageReceived(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame>, CefProcessId processId, CefRefPtr<CefProcessMessage> message)
+static void sendJavascriptCallback(CefRefPtr<CefFrame> frame, int functionId, const std::string &jsonOutput)
+{
+	if (!frame || !frame->IsValid())
+		return;
+
+	CefRefPtr<CefProcessMessage> msg = CefProcessMessage::Create("executeCallback");
+	CefRefPtr<CefListValue> execute_args = msg->GetArgumentList();
+	execute_args->SetInt(0, functionId);
+	execute_args->SetString(1, jsonOutput);
+	frame->SendProcessMessage(PID_RENDERER, msg);
+}
+
+bool BrowserClient::OnProcessMessageReceived(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, CefProcessId processId, CefRefPtr<CefProcessMessage> message)
 {
 	const std::string &name = message->GetName();
 	CefRefPtr<CefListValue> input_args = message->GetArgumentList();
@@ -211,6 +224,7 @@ bool BrowserClient::OnProcessMessageReceived(CefRefPtr<CefBrowser> browser, CefR
 	if (JavascriptApi::isBrowserFunctionName(name))
 	{
 		std::string jsonOutput = "{}";
+		SlBrowser::WindowTask windowTask;
 
 		std::vector <CefRefPtr<CefValue>> argsWithoutFunc;
 
@@ -238,17 +252,12 @@ bool BrowserClient::OnProcessMessageReceived(CefRefPtr<CefBrowser> browser, CefR
 				break;
 			}
 
-			SlBrowser::instance().m_widget->resize(w, h);
+			windowTask = [w, h](QWidget &window) { window.resize(w, h); };
 			break;
 		}
 		case JavascriptApi::JS_BROWSER_BRING_FRONT:
 		{
-			HWND hwnd = HWND(SlBrowser::instance().m_widget->winId());
-
-			if (::IsIconic(hwnd))
-				::ShowWindow(hwnd, SW_RESTORE);
-
-			WindowsFunctions::ForceForegroundWindow(hwnd);
+			windowTask = &SlBrowser::activateWindow;
 			break;
 		}
 		case JavascriptApi::JS_BROWSER_SET_WINDOW_POSITION:
@@ -262,7 +271,7 @@ bool BrowserClient::OnProcessMessageReceived(CefRefPtr<CefBrowser> browser, CefR
 			int x = argsWithoutFunc[0]->GetInt();
 			int y = argsWithoutFunc[1]->GetInt();
 
-			SlBrowser::instance().m_widget->move(x, y);
+			windowTask = [x, y](QWidget &window) { window.move(x, y); };
 			break;
 		}
 		case JavascriptApi::JS_BROWSER_SET_ALLOW_HIDE_BROWSER:
@@ -273,7 +282,8 @@ bool BrowserClient::OnProcessMessageReceived(CefRefPtr<CefBrowser> browser, CefR
 				break;
 			}
 
-			SlBrowser::instance().m_allowHideBrowser = argsWithoutFunc[0]->GetBool();
+			bool allowHide = argsWithoutFunc[0]->GetBool();
+			windowTask = [allowHide](QWidget &) { SlBrowser::instance().m_allowHideBrowser = allowHide; };
 			break;
 		}
 		case JavascriptApi::JS_BROWSER_SET_HIDDEN_STATE:
@@ -284,25 +294,30 @@ bool BrowserClient::OnProcessMessageReceived(CefRefPtr<CefBrowser> browser, CefR
 				break;
 			}
 
-			SlBrowser::instance().m_widget->setHidden(argsWithoutFunc[0]->GetBool());
-			SlBrowser::instance().saveHiddenState(SlBrowser::instance().m_widget->isHidden());
-
-			if (!SlBrowser::instance().m_widget->isHidden())
-			{
-				HWND hwnd = HWND(SlBrowser::instance().m_widget->winId());
-				WindowsFunctions::ForceForegroundWindow(hwnd);
-			}
+			bool hidden = argsWithoutFunc[0]->GetBool();
+			windowTask = [hidden](QWidget &window) {
+				window.setHidden(hidden);
+				SlBrowser::instance().saveHiddenState(window.isHidden());
+				if (!window.isHidden())
+					SlBrowser::activateWindow(window);
+			};
 
 			break;
 		}
 		}
 
-		CefRefPtr<CefProcessMessage> msg = CefProcessMessage::Create("executeCallback");
-		CefRefPtr<CefListValue> execute_args = msg->GetArgumentList();
-		execute_args->SetInt(0, funcid);
-		execute_args->SetString(1, jsonOutput);
+		if (windowTask)
+		{
+			auto taskWithReply = [task = std::move(windowTask), frame, funcid](QWidget &window) {
+				task(window);
+				CefPostTask(TID_UI, base::BindOnce(&sendJavascriptCallback, frame, funcid, std::string("{}")));
+			};
+			if (SlBrowser::instance().postWindowTask(std::move(taskWithReply)))
+				return true;
+			jsonOutput = Json(Json::object({{"error", "Browser window is shutting down"}})).dump();
+		}
 
-		SendBrowserProcessMessage(browser, PID_RENDERER, msg);
+		sendJavascriptCallback(frame, funcid, jsonOutput);
 	}
 	else
 	{
@@ -333,8 +348,9 @@ void BrowserClient::GetViewRect(CefRefPtr<CefBrowser>, CefRect &rect)
 
 bool BrowserClient::OnTooltip(CefRefPtr<CefBrowser>, CefString &text)
 {
-	std::string str_text = text;
-	QMetaObject::invokeMethod(QCoreApplication::instance()->thread(), [str_text]() { QToolTip::showText(QCursor::pos(), str_text.c_str()); });
+	SlBrowser::instance().postWindowTask([tooltip = text.ToString()](QWidget &) {
+		QToolTip::showText(QCursor::pos(), tooltip.c_str());
+	});
 	return true;
 }
 

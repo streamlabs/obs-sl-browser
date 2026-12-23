@@ -5,13 +5,22 @@
 
 #include <QWidget>
 
+#include <atomic>
+#include <functional>
+#include <mutex>
+#include <vector>
+
 class SlBrowser
 {
 public:
 	void run(int argc, char *argv[]);
 
-	static void CreateCefBrowser(int arg);
 	static std::string getDefaultUrl();
+	using WindowTask = std::function<void(QWidget &)>;
+	bool postWindowTask(WindowTask task);
+	bool showWindowFromPlugin();
+	static void activateWindow(QWidget &window);
+	bool isBrowserReady() const { return m_browserReady; }
 
 	bool getSavedHiddenState() const;
 	void saveHiddenState(const bool b) const;
@@ -23,7 +32,6 @@ public:
 	void setMainLoadingInProgress(const bool b) { m_mainLoadingInProgress = b; }
 
 public:
-	QWidget *m_widget = nullptr;
 	CefRefPtr<BrowserApp> m_app = nullptr;
 	CefRefPtr<CefBrowser> m_browser = nullptr;
 	CefRefPtr<BrowserClient> browserClient = nullptr;
@@ -45,6 +53,9 @@ private:
 	bool browserInit();
 	void browserShutdown();
 	void browserManagerThread();
+	static void CreateCefBrowser(CefWindowHandle parentWindow, int width, int height);
+	void finishWindowStartup();
+	void stopWindowTasks();
 
 	std::wstring getCacheDir() const;
 
@@ -53,7 +64,14 @@ private:
 
 	bool m_mainPageSuccess = false;
 	bool m_mainLoadingInProgress = false;
-	bool m_cefCreated = false;
+	std::atomic<bool> m_browserReady = false;
+
+	QWidget *m_widget = nullptr;
+	// Serialize posting with startup and shutdown of the Qt receiver.
+	std::mutex m_windowMutex;
+	std::vector<WindowTask> m_pendingWindowTasks;
+	bool m_windowReady = false;
+	bool m_windowClosing = false;
 
 public:
 	// Disallow copying
