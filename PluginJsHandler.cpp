@@ -6,6 +6,7 @@
 #include "GrpcPlugin.h"
 #include "WebServer.h"
 #include "WindowsFunctions.h"
+#include "CrashHandler.h"
 #include "SlDockEventFilter.h"
 
 // Windows
@@ -228,7 +229,7 @@ static long long nowMs()
 	return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-void PluginJsHandler::start()
+void PluginJsHandler::start(const std::wstring &browserPath, const std::wstring &obsBinaryDirectory)
 {
 	m_running = true;
 	m_workerThread = std::thread(&PluginJsHandler::workerThread, this);
@@ -239,7 +240,8 @@ void PluginJsHandler::start()
 	QObject::connect(m_uiHeartbeatTimer, &QTimer::timeout, m_uiHeartbeatTimer, [this]() { m_lastUiHeartbeatMs = nowMs(); });
 	m_uiHeartbeatTimer->start(1000);
 
-	m_freezeCheckThread = std::thread(&PluginJsHandler::freezeCheckThread, this);
+	m_freezeCheckThread = std::thread(&PluginJsHandler::freezeCheckThread, this, GetCurrentThreadId(),
+					  browserPath, obsBinaryDirectory);
 
 	signal_handler_connect(obs_get_signal_handler(), "source_remove", onDetachedSourceRemove, this);
 }
@@ -362,7 +364,8 @@ void CALLBACK freezePromptTimer(HWND, UINT, UINT_PTR, DWORD)
 }
 }
 
-void PluginJsHandler::freezeCheckThread()
+void PluginJsHandler::freezeCheckThread(DWORD uiThreadId, const std::wstring &browserPath,
+					const std::wstring &obsBinaryDirectory)
 {
 	while (m_running)
 	{
@@ -370,9 +373,14 @@ void PluginJsHandler::freezeCheckThread()
 		{
 			blog(LOG_ERROR, "PluginJsHandler::freezeCheckThread - UI seems frozen.");
 
+			CrashHandler::FreezeReport report(uiThreadId, browserPath, obsBinaryDirectory);
+			if (!m_running || nowMs() - m_lastUiHeartbeatMs <= kFrozenMs)
+				continue;
+
 			FreezePrompt prompt{m_running, m_lastUiHeartbeatMs};
 			t_freezePrompt = &prompt;
 			const UINT_PTR timer = SetTimer(nullptr, 0, 250, freezePromptTimer);
+			const long long promptStartedMs = nowMs();
 			int result = MessageBoxA(0, "The UI is not responding.\nForce OBS to close? A crash report will be written.", "Frozen", MB_YESNO | MB_ICONERROR);
 			KillTimer(nullptr, timer);
 			t_freezePrompt = nullptr;
@@ -394,12 +402,11 @@ void PluginJsHandler::freezeCheckThread()
 					continue;
 				}
 
-				// Try to invoke crash handler (works often enough to get reports we need)
-				*((unsigned int *)0) = 0xDEAD;
-				abort();
+				report.forceClose(nowMs() - promptStartedMs);
 			}
 
 			// Keep monitoring, but don't ask again until this freeze is over.
+			report.discardSnapshot();
 			while (m_running && nowMs() - m_lastUiHeartbeatMs > kFrozenMs)
 				std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
