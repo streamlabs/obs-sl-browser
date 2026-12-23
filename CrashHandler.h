@@ -99,7 +99,7 @@ private:
 		{
 		    // Small dmp with just stack, in case heap is huge and something goes wrong with how easy it is to open
 		    auto dumped = pMiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), hFileStackDmp, MINIDUMP_TYPE(MiniDumpWithIndirectlyReferencedMemory | MiniDumpScanMemory), e ? &exceptionInfo : nullptr, nullptr, nullptr);
-		    sendReportToSentry(instance().m_logfilePaths, finalPath_StackDmp, instance().m_sentryURI);
+		    sendReportToSentry(instance().m_logfilePaths, finalPath_StackDmp, instance().m_sentryURI, e);
 		    CloseHandle(hFileStackDmp);
 		    std::filesystem::remove(finalPath_StackDmp, ec);
 		}
@@ -146,17 +146,60 @@ private:
 		return out;
 	}
 
-	static std::string buildSentryJson(const std::string &version, const std::string &runtimeVersion, const std::string &githubRevision, const std::string &revision)
+	struct CrashSite
+	{
+		std::string module;
+		std::string offset;
+		std::string moduleId;
+	};
+
+	static CrashSite describeCrashSite(const EXCEPTION_POINTERS *e)
+	{
+		CrashSite site;
+
+		if (!e || !e->ExceptionRecord)
+			return site;
+
+		const void *address = e->ExceptionRecord->ExceptionAddress;
+		if (!address)
+			return site;
+		HMODULE hModule = nullptr;
+
+		if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)address, &hModule) || !hModule)
+			return site;
+
+		wchar_t modulePath[MAX_PATH];
+		DWORD len = GetModuleFileNameW(hModule, modulePath, MAX_PATH);
+
+		if (len == 0 || len >= MAX_PATH)
+			return site;
+
+		const auto *dos = (const IMAGE_DOS_HEADER *)hModule;
+		const auto *nt = (const IMAGE_NT_HEADERS *)((const BYTE *)hModule + dos->e_lfanew);
+
+		char buf[32];
+		snprintf(buf, sizeof(buf), "0x%llx", (unsigned long long)((const BYTE *)address - (const BYTE *)hModule));
+		site.offset = buf;
+		snprintf(buf, sizeof(buf), "%08lx%lx", (unsigned long)nt->FileHeader.TimeDateStamp, (unsigned long)nt->OptionalHeader.SizeOfImage);
+		site.moduleId = buf;
+		site.module = WindowsFunctions::PathToUtf8(std::filesystem::path(modulePath).filename());
+		return site;
+	}
+
+	static std::string buildSentryJson(const std::string &version, const std::string &runtimeVersion, const std::string &githubRevision, const std::string &revision, const CrashSite &site)
 	{
 		std::string json = "{\"release\":\"" + jsonEscape(version) + "\", \"tags\":{\"gitrev\":\"" + jsonEscape(githubRevision) + "\", \"revision\":\"" + jsonEscape(revision) + "\", \"obs_build_version\":\"" + jsonEscape(version) + "\"";
 
 		if (!runtimeVersion.empty())
 			json += ", \"obs_runtime_version\":\"" + jsonEscape(runtimeVersion) + "\"";
 
+		if (!site.module.empty())
+			json += ", \"crash_module\":\"" + jsonEscape(site.module) + "\", \"crash_offset\":\"" + jsonEscape(site.offset) + "\", \"crash_module_id\":\"" + jsonEscape(site.moduleId) + "\"";
+
 		return json + "}}";
 	}
 
-	static void sendReportToSentry(const std::vector<std::filesystem::path> &logfiles, const std::filesystem::path &minidump_path, const std::string &uri)
+	static void sendReportToSentry(const std::vector<std::filesystem::path> &logfiles, const std::filesystem::path &minidump_path, const std::string &uri, const EXCEPTION_POINTERS *e)
 	{
 		DWORD httpCode = 0;
 		DWORD timeoutMS = 10000;
@@ -206,6 +249,10 @@ private:
 			// Open log file
 			std::ifstream logfile(logfile_path, std::ios::binary | std::ios::ate);
 			std::streamsize size = logfile.tellg();
+
+			if (size <= 0)
+				continue;
+
 			logfile.seekg(0, std::ios::beg);
 			
 			// If the log file is larger than 2MB, we want to keep only the last 2MB
@@ -218,7 +265,7 @@ private:
 			std::string filename = WindowsFunctions::PathToUtf8(logfile_path.filename());
 
 			// Construct payload
-			payload += "Content-Disposition: form-data; name=\"log_file\"" + std::to_string(i) + "; filename=\"" + filename + "\"\r\n";
+			payload += "Content-Disposition: form-data; name=\"log_file" + std::to_string(i) + "\"; filename=\"" + filename + "\"\r\n";
 			payload += "Content-Type: text/plain\r\n";
 			payload += "\r\n";
 			payload += logfileContent + "\r\n";
@@ -228,7 +275,7 @@ private:
 		// Construct tags payload
 		payload += "Content-Disposition: form-data; name=\"sentry\"\r\n";
 		payload += "\r\n";
-		payload += buildSentryJson(version, instance().m_obsRuntimeVersion, githubRevision, revision) + "\r\n";
+		payload += buildSentryJson(version, instance().m_obsRuntimeVersion, githubRevision, revision, describeCrashSite(e)) + "\r\n";
 		payload += "--BOUNDARY--\r\n";
 
 
