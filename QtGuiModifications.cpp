@@ -195,10 +195,19 @@ void QtGuiModifications::onStartStreamingRequest()
 
 void QtGuiModifications::copyStylesOfObsButton()
 {
-	m_sl_streamButton->setText(m_obs_streamButton->text());
+	const auto text = m_obs_streamButton->text();
+	if (m_sl_streamButton->text() != text)
+		m_sl_streamButton->setText(text);
+
 	m_sl_streamButton->setEnabled(true);
-	m_sl_streamButton->setStyleSheet(m_obs_streamButton->styleSheet());
-	m_sl_streamButton->setMenu(m_obs_streamButton->menu());
+
+	const auto styleSheet = m_obs_streamButton->styleSheet();
+	if (m_sl_streamButton->styleSheet() != styleSheet)
+		m_sl_streamButton->setStyleSheet(styleSheet);
+
+	auto *menu = m_obs_streamButton->menu();
+	if (m_sl_streamButton->menu() != menu)
+		m_sl_streamButton->setMenu(menu);
 }
 
 void QtGuiModifications::stop()
