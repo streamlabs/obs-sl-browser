@@ -16,6 +16,7 @@
 #include <new>
 #include <sstream>
 #include <iomanip>
+#include <intrin.h>
 #include <ShlObj.h>
 
 #include "WindowsFunctions.h"
@@ -228,7 +229,8 @@ private:
 	std::vector<std::filesystem::path> m_logfilePaths;
 	LPTOP_LEVEL_EXCEPTION_FILTER m_normalCrashHandler = nullptr;
 	std::atomic<DWORD> m_reportingThreadId{0};
-	HANDLE m_filterFinished = nullptr;
+	std::atomic<bool> m_filterFinished{false};
+	HANDLE m_filterFinishedEvent = nullptr;
 	void *volatile *m_hostExitSlot = nullptr;
 
 private:
@@ -238,15 +240,25 @@ private:
 
 	CrashHandler()
 	{
-		m_filterFinished = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		m_filterFinishedEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 		m_hostExitSlot = findHostExitImport();
 		m_normalCrashHandler = ::SetUnhandledExceptionFilter(unhandledHandler);
 	}
 
 	~CrashHandler()
 	{
-		if (m_filterFinished)
-			CloseHandle(m_filterFinished);
+		if (m_filterFinishedEvent)
+			CloseHandle(m_filterFinishedEvent);
+	}
+
+	void waitForReport() const
+	{
+		if (m_filterFinishedEvent && WaitForSingleObject(m_filterFinishedEvent, INFINITE) == WAIT_OBJECT_0)
+			return;
+
+		// Keep the first fault in charge even if Windows could not allocate the event.
+		while (!m_filterFinished.load(std::memory_order_acquire))
+			Sleep(50);
 	}
 
 private:
@@ -533,7 +545,6 @@ private:
 	};
 
 	inline static thread_local CrashContext *t_crashContext = nullptr;
-	inline static std::atomic<ExitFunction> s_originalExit{nullptr};
 
 	static void reportOnce(CrashContext &context)
 	{
@@ -558,7 +569,7 @@ private:
 		}
 		__except (EXCEPTION_EXECUTE_HANDLER)
 		{
-			// A second hardware fault during reporting must not prevent CRT exit.
+			// A second hardware fault during reporting must not prevent process termination.
 		}
 	}
 
@@ -566,8 +577,26 @@ private:
 	{
 		if (t_crashContext)
 			reportWithExceptionGuard(*t_crashContext);
-		s_originalExit.load(std::memory_order_acquire)(status);
-		ExitProcess(static_cast<UINT>(status));
+		else
+			// An unrelated exit through the temporary hook must not interrupt the crash report.
+			instance().waitForReport();
+
+		// Do not run CRT or DLL teardown in a process that may hold locks on faulting threads.
+		TerminateProcess(GetCurrentProcess(), static_cast<UINT>(status));
+		__fastfail(FAST_FAIL_FATAL_APP_EXIT);
+	}
+
+	static LONG callPreviousFilter(LPTOP_LEVEL_EXCEPTION_FILTER filter, EXCEPTION_POINTERS *e)
+	{
+		__try
+		{
+			return filter(e);
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER)
+		{
+			// The original fault context is still available if OBS faults while handling it.
+			return EXCEPTION_CONTINUE_SEARCH;
+		}
 	}
 
 	static bool replaceExitImport(void *volatile *slot, ExitFunction expected, ExitFunction replacement)
@@ -631,15 +660,12 @@ private:
 		return nullptr;
 	}
 
-	bool hookHostExit()
+	ExitFunction hookHostExit()
 	{
 		if (!m_hostExitSlot)
-			return false;
+			return nullptr;
 		const auto original = reinterpret_cast<ExitFunction>(*m_hostExitSlot);
-		if (!original)
-			return false;
-		s_originalExit.store(original, std::memory_order_release);
-		return replaceExitImport(m_hostExitSlot, original, exitWithReport);
+		return original && replaceExitImport(m_hostExitSlot, original, exitWithReport) ? original : nullptr;
 	}
 
 	static LONG CALLBACK unhandledHandler(EXCEPTION_POINTERS *e)
@@ -649,31 +675,33 @@ private:
 		DWORD reportingThreadId = 0;
 		if (!handler.m_reportingThreadId.compare_exchange_strong(reportingThreadId, threadId))
 		{
-			// Give the first filter time to handle the exception without waiting on a reentrant fault.
-			if (reportingThreadId != threadId && handler.m_filterFinished)
-				WaitForSingleObject(handler.m_filterFinished, 15000);
+			// Only the first faulting thread may initiate termination while reporting is active.
+			if (reportingThreadId != threadId)
+				handler.waitForReport();
 			return EXCEPTION_CONTINUE_SEARCH;
 		}
 
 		CrashContext context{e, threadId};
 		t_crashContext = &context;
 		LONG result = EXCEPTION_CONTINUE_SEARCH;
+		ExitFunction originalExit = nullptr;
 		if (handler.m_normalCrashHandler)
 		{
 			// Redirect only the host's imported exit(), leaving the CRT code and other modules alone.
-			const bool hooked = handler.hookHostExit();
-			if (!hooked)
+			originalExit = handler.hookHostExit();
+			if (!originalExit)
 				reportWithExceptionGuard(context);
-			result = handler.m_normalCrashHandler(e);
-			if (hooked)
-				replaceExitImport(handler.m_hostExitSlot, exitWithReport, s_originalExit.load(std::memory_order_acquire));
+			result = callPreviousFilter(handler.m_normalCrashHandler, e);
 		}
 
 		// Covers the proxy process and any previous filter that returns instead of exiting.
 		reportWithExceptionGuard(context);
 		t_crashContext = nullptr;
-		if (handler.m_filterFinished)
-			SetEvent(handler.m_filterFinished);
+		if (originalExit)
+			replaceExitImport(handler.m_hostExitSlot, exitWithReport, originalExit);
+		handler.m_filterFinished.store(true, std::memory_order_release);
+		if (handler.m_filterFinishedEvent)
+			SetEvent(handler.m_filterFinishedEvent);
 		return result;
 	}
 };

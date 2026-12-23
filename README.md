@@ -6,7 +6,7 @@ Remote debugging is off by default. To debug the plugin's page, set `SL_PLUGIN_R
 
 When the Windows UI watchdog detects a stall, it gives the bundled `sl-browser.exe` helper up to two seconds to capture a temporary UI-thread minidump before displaying the Force Close prompt. Force-close reports use the Sentry tag `crash_reason:ui_watchdog_force_close` and include the time the prompt was open. The initial snapshot is attached as `ui-freeze.dmp` when available. It is discarded when the user declines or the UI recovers.
 
-On Windows, Streamlabs ties each crash report to the original exception thread and attempts one upload per crashing process. In stock OBS, the native crash handler runs before the Streamlabs upload and the original CRT exit completes afterward.
+On Windows, Streamlabs ties each crash report to the original exception thread and attempts one upload per crashing process. In stock OBS, the native crash handler runs before the Streamlabs upload. After the upload attempt, the crash path terminates the process with OBS's requested exit status and skips CRT and DLL teardown.
 
 ## Local Build Instructions
 
