@@ -1,10 +1,13 @@
 #pragma once
 
 #include <Dbghelp.h>
+#include <atomic>
 #include <charconv>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -13,13 +16,9 @@
 #include <new>
 #include <sstream>
 #include <iomanip>
-#include <detours.h>
 #include <ShlObj.h>
-#include <psapi.h>
 
 #include "WindowsFunctions.h"
-
-#pragma comment(lib, "Psapi.lib")
 
 class CrashHandler
 {
@@ -228,13 +227,27 @@ private:
 	std::string m_obsRuntimeVersion;
 	std::vector<std::filesystem::path> m_logfilePaths;
 	LPTOP_LEVEL_EXCEPTION_FILTER m_normalCrashHandler = nullptr;
+	std::atomic<DWORD> m_reportingThreadId{0};
+	HANDLE m_filterFinished = nullptr;
+	void *volatile *m_hostExitSlot = nullptr;
 
 private:
 	static constexpr DWORD kFreezeException = 0xE0534C01;
 	inline static thread_local const FreezeReport *t_freezeReport = nullptr;
 	inline static thread_local ULONGLONG t_freezePromptElapsedMs = 0;
 
-	CrashHandler() { m_normalCrashHandler = ::SetUnhandledExceptionFilter(unhandledHandler); }
+	CrashHandler()
+	{
+		m_filterFinished = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		m_hostExitSlot = findHostExitImport();
+		m_normalCrashHandler = ::SetUnhandledExceptionFilter(unhandledHandler);
+	}
+
+	~CrashHandler()
+	{
+		if (m_filterFinished)
+			CloseHandle(m_filterFinished);
+	}
 
 private:
 	static bool writeMinidump(HANDLE process, HANDLE file, MINIDUMP_TYPE type, MINIDUMP_EXCEPTION_INFORMATION *exception,
@@ -251,10 +264,10 @@ private:
 		return written;
 	}
 
-	static void makeMinidump(EXCEPTION_POINTERS *e)
+	static void makeMinidump(EXCEPTION_POINTERS *e, DWORD faultingThreadId)
 	{
 		MINIDUMP_EXCEPTION_INFORMATION exceptionInfo;
-		exceptionInfo.ThreadId = GetCurrentThreadId();
+		exceptionInfo.ThreadId = faultingThreadId;
 		exceptionInfo.ExceptionPointers = e;
 		exceptionInfo.ClientPointers = FALSE;
 	
@@ -510,58 +523,157 @@ private:
 		WindowsFunctions::HTTPRequest(uri, method, headers, &httpCode, timeoutMS, response, payload, "application/json");
 	}
 
-	EXCEPTION_POINTERS *m_exceptionPointers = nullptr;
+	using ExitFunction = void (__cdecl *)(int);
 
-	// Detour function
-	static void MyExit(int status)
+	struct CrashContext
 	{
-		// OBS crash handler calls exit() at the end
-		makeMinidump(instance().m_exceptionPointers);
-		instance().m_exceptionPointers = nullptr;
+		EXCEPTION_POINTERS *exception;
+		DWORD threadId;
+		bool reported = false;
+	};
+
+	inline static thread_local CrashContext *t_crashContext = nullptr;
+	inline static std::atomic<ExitFunction> s_originalExit{nullptr};
+
+	static void reportOnce(CrashContext &context)
+	{
+		if (context.reported)
+			return;
+		context.reported = true;
+		try
+		{
+			makeMinidump(context.exception, context.threadId);
+		}
+		catch (...)
+		{
+			// An upload or dump preparation failure must still allow process termination.
+		}
 	}
 
-	static LONG CALLBACK unhandledHandler(EXCEPTION_POINTERS* e)
+	static void reportWithExceptionGuard(CrashContext &context)
 	{
-		instance().m_exceptionPointers = e;
-
-		// Override exit function
-		if (instance().m_normalCrashHandler)
+		__try
 		{
-		    HMODULE hModules[1024];
-		    DWORD cbNeeded;
-		    if (EnumProcessModules(GetCurrentProcess(), hModules, sizeof(hModules), &cbNeeded))
-		    {
-			    for (unsigned int i = 0; i < (cbNeeded / sizeof(HMODULE)); i++)
-			    {
-				    char szModuleName[MAX_PATH];
-				    if (GetModuleFileNameExA(GetCurrentProcess(), hModules[i], szModuleName, sizeof(szModuleName)))
-				    {
-					    if (strstr(szModuleName, "msvcrt.dll") || strstr(szModuleName, "ucrtbase.dll"))
-					    {
-						    FARPROC pExit = GetProcAddress(hModules[i], "exit");
+			reportOnce(context);
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER)
+		{
+			// A second hardware fault during reporting must not prevent CRT exit.
+		}
+	}
 
-						    if (pExit != NULL)
-						    {
-							    // Hook the exit function in the main module
-							    DetourTransactionBegin();
-							    DetourUpdateThread(GetCurrentThread());
-							    DetourAttach((void **)&pExit, (void *)MyExit);
-							    DetourTransactionCommit();
-						    }
-					    }
-				    }
-			    }
-		    }
+	[[noreturn]] static void __cdecl exitWithReport(int status)
+	{
+		if (t_crashContext)
+			reportWithExceptionGuard(*t_crashContext);
+		s_originalExit.load(std::memory_order_acquire)(status);
+		ExitProcess(static_cast<UINT>(status));
+	}
 
-		    // If not handled, call the previous filter if it exists
-		    if (instance().m_normalCrashHandler != nullptr)
-			    instance().m_normalCrashHandler(e);
+	static bool replaceExitImport(void *volatile *slot, ExitFunction expected, ExitFunction replacement)
+	{
+		auto *address = const_cast<void **>(slot);
+		DWORD protection = 0;
+		if (!VirtualProtect(address, sizeof(*slot), PAGE_READWRITE, &protection))
+			return false;
+
+		void *previous = InterlockedCompareExchangePointer(
+			slot, reinterpret_cast<void *>(replacement), reinterpret_cast<void *>(expected));
+		DWORD ignored;
+		VirtualProtect(address, sizeof(*slot), protection, &ignored);
+		return previous == reinterpret_cast<void *>(expected);
+	}
+
+	static void *volatile *findHostExitImport()
+	{
+		const auto *image = reinterpret_cast<const BYTE *>(GetModuleHandleW(nullptr));
+		if (!image)
+			return nullptr;
+		const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(image);
+		if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < static_cast<LONG>(sizeof(IMAGE_DOS_HEADER)))
+			return nullptr;
+		const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(image + dos->e_lfanew);
+		if (nt->Signature != IMAGE_NT_SIGNATURE ||
+		    nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_IMPORT)
+			return nullptr;
+		const DWORD imageSize = nt->OptionalHeader.SizeOfImage;
+		const auto &imports = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+		if (imageSize < sizeof(IMAGE_THUNK_DATA) ||
+		    !imports.VirtualAddress || imports.VirtualAddress >= imageSize ||
+		    imports.Size > imageSize - imports.VirtualAddress)
+			return nullptr;
+
+		const auto *descriptor = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR *>(image + imports.VirtualAddress);
+		for (DWORD i = 0; i < imports.Size / sizeof(*descriptor) && descriptor[i].Name; ++i)
+		{
+			DWORD name = descriptor[i].OriginalFirstThunk;
+			DWORD entry = descriptor[i].FirstThunk;
+			if (!name || !entry)
+				continue;
+
+			for (; name <= imageSize - sizeof(IMAGE_THUNK_DATA) && entry <= imageSize - sizeof(IMAGE_THUNK_DATA);
+			     name += sizeof(IMAGE_THUNK_DATA), entry += sizeof(IMAGE_THUNK_DATA))
+			{
+				const auto *lookup = reinterpret_cast<const IMAGE_THUNK_DATA *>(image + name);
+				const auto data = lookup->u1.AddressOfData;
+				if (!data)
+					break;
+				if (IMAGE_SNAP_BY_ORDINAL(data) ||
+				    data > imageSize - offsetof(IMAGE_IMPORT_BY_NAME, Name) - sizeof("exit"))
+					continue;
+				const auto *import = reinterpret_cast<const IMAGE_IMPORT_BY_NAME *>(image + data);
+				if (std::memcmp(import->Name, "exit", sizeof("exit")) != 0)
+					continue;
+
+				return reinterpret_cast<void *volatile *>(const_cast<BYTE *>(image + entry));
+			}
+		}
+		return nullptr;
+	}
+
+	bool hookHostExit()
+	{
+		if (!m_hostExitSlot)
+			return false;
+		const auto original = reinterpret_cast<ExitFunction>(*m_hostExitSlot);
+		if (!original)
+			return false;
+		s_originalExit.store(original, std::memory_order_release);
+		return replaceExitImport(m_hostExitSlot, original, exitWithReport);
+	}
+
+	static LONG CALLBACK unhandledHandler(EXCEPTION_POINTERS *e)
+	{
+		auto &handler = instance();
+		const DWORD threadId = GetCurrentThreadId();
+		DWORD reportingThreadId = 0;
+		if (!handler.m_reportingThreadId.compare_exchange_strong(reportingThreadId, threadId))
+		{
+			// Give the first filter time to handle the exception without waiting on a reentrant fault.
+			if (reportingThreadId != threadId && handler.m_filterFinished)
+				WaitForSingleObject(handler.m_filterFinished, 15000);
+			return EXCEPTION_CONTINUE_SEARCH;
 		}
 
-		// Run ours if haven't yet
-		if (instance().m_exceptionPointers != nullptr)
-			makeMinidump(e);
+		CrashContext context{e, threadId};
+		t_crashContext = &context;
+		LONG result = EXCEPTION_CONTINUE_SEARCH;
+		if (handler.m_normalCrashHandler)
+		{
+			// Redirect only the host's imported exit(), leaving the CRT code and other modules alone.
+			const bool hooked = handler.hookHostExit();
+			if (!hooked)
+				reportWithExceptionGuard(context);
+			result = handler.m_normalCrashHandler(e);
+			if (hooked)
+				replaceExitImport(handler.m_hostExitSlot, exitWithReport, s_originalExit.load(std::memory_order_acquire));
+		}
 
-		return EXCEPTION_CONTINUE_SEARCH;
+		// Covers the proxy process and any previous filter that returns instead of exiting.
+		reportWithExceptionGuard(context);
+		t_crashContext = nullptr;
+		if (handler.m_filterFinished)
+			SetEvent(handler.m_filterFinished);
+		return result;
 	}
 };
