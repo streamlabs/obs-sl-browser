@@ -1,4 +1,5 @@
 #include "GrpcBrowser.h"
+#include "JavascriptApi.h"
 #include "SlBrowser.h"
 
 #include <include/base/cef_callback.h>
@@ -23,10 +24,10 @@ class grpc_proxy_objImpl final : public grpc_proxy_obj::Service
 	grpc::Status com_grpc_js_executeCallback(grpc::ServerContext *context, const grpc_js_api_ExecuteCallback *request, grpc_js_api_Reply *response) override
 	{
 		return postBrowserTask(base::BindOnce([](int functionId, const std::string &json) {
-			auto client = SlBrowser::instance().browserClient;
-			if (!client)
+			const auto &main = SlBrowser::instance().m_mainBrowser;
+			if (!main || !main->client)
 				return;
-			if (auto browser = client->PopCallback(functionId))
+			if (auto browser = main->client->PopCallback(functionId))
 			{
 				CefRefPtr<CefProcessMessage> msg = CefProcessMessage::Create("executeCallback");
 				auto args = msg->GetArgumentList();
@@ -44,10 +45,10 @@ class grpc_proxy_objImpl final : public grpc_proxy_obj::Service
 	grpc::Status com_grpc_run_javascriptOnBrowser(grpc::ServerContext *context, const grpc_run_javascriptOnBrowser *request, grpc_empty_Reply *response) override
 	{
 		return postBrowserTask(base::BindOnce([](const std::string &script) {
-			auto client = SlBrowser::instance().browserClient;
-			if (!client)
+			const auto &main = SlBrowser::instance().m_mainBrowser;
+			if (!main || !main->client)
 				return;
-			if (auto browser = client->GetMostRecentRenderKnown())
+			if (auto browser = main->client->GetMostRecentRenderKnown())
 			{
 				CefRefPtr<CefProcessMessage> msg = CefProcessMessage::Create("executeJavascript");
 				msg->GetArgumentList()->SetString(0, script);
@@ -58,6 +59,12 @@ class grpc_proxy_objImpl final : public grpc_proxy_obj::Service
 				printf("com_grpc_run_javascriptOnBrowser failed to find a suitable browser\n");
 			}
 		}, request->str()));
+	}
+
+	grpc::Status com_grpc_obs_event(grpc::ServerContext *context, const grpc_obs_event *request, grpc_empty_Reply *response) override
+	{
+		BrowserClient::SendObsEventToReceiver(request->jsonstr());
+		return grpc::Status::OK;
 	}
 
 	grpc::Status com_grpc_window_toggleVisibility(grpc::ServerContext *context, const grpc_window_toggleVisibility *request, grpc_empty_Reply *response) override
@@ -114,6 +121,7 @@ bool GrpcBrowser::startServer(int32_t listenPort)
 
 	m_builder = std::make_unique<grpc::ServerBuilder>();
 	m_builder->AddListeningPort(std::string("localhost:") + std::to_string(m_listenPort), grpc::InsecureServerCredentials());
+	m_builder->SetMaxReceiveMessageSize((int)JavascriptApi::kMaxReplyBytes + 64 * 1024);
 
 	m_serverObj = std::make_unique<grpc_proxy_objImpl>();
 	m_builder->RegisterService(m_serverObj.get());

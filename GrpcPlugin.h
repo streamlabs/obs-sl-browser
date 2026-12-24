@@ -22,6 +22,7 @@ public:
 	bool send_executeCallback(const int functionId, const std::string &jsonStr);
 	bool send_executeJavascript(const std::string &codeStr, std::chrono::system_clock::time_point deadline);
 	bool send_windowToggleVisibility(std::chrono::system_clock::time_point deadline);
+	bool send_obsEvent(const std::string &json);
 
 private:
 	std::atomic<bool> m_connected{false};

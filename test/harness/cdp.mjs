@@ -9,6 +9,8 @@
  */
 
 import { readFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { request } from "node:http";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { sleep } from "./obs.mjs";
@@ -19,6 +21,28 @@ export async function listPages(port) {
 	const res = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(3000) });
 	if (!res.ok) throw new Error(`DevTools returned HTTP ${res.status}`);
 	return (await res.json()).filter((t) => t.type === "page" && t.webSocketDebuggerUrl);
+}
+
+/** Probe the WebSocket Origin check used by Chrome's DevTools frontends. */
+export function upgradeStatus(webSocketUrl, origin) {
+	const url = new URL(webSocketUrl);
+	if (url.protocol !== "ws:") throw new Error(`unexpected DevTools protocol: ${url.protocol}`);
+	url.protocol = "http:";
+	return new Promise((resolve, reject) => {
+		const req = request(url, {
+			headers: {
+				Connection: "Upgrade",
+				Upgrade: "websocket",
+				"Sec-WebSocket-Key": randomBytes(16).toString("base64"),
+				"Sec-WebSocket-Version": "13",
+				Origin: origin,
+			},
+		}, (res) => { res.on("error", reject); res.resume(); resolve(res.statusCode); });
+		req.on("upgrade", (res, socket) => { socket.destroy(); resolve(res.statusCode); });
+		req.on("error", reject);
+		req.setTimeout(3000, () => req.destroy(new Error("DevTools WebSocket upgrade timed out")));
+		req.end();
+	});
 }
 
 /** Wait for an attachable page, preferring one whose url contains `match`. */
@@ -38,6 +62,12 @@ export async function waitForPage(port, match, timeoutMs = 60000) {
 	throw new Error(
 		`no attachable page${match ? ` matching "${match}"` : ""} within ${timeoutMs / 1000}s.` +
 		(seen.length ? `\nAttachable now: ${seen.map((p) => p.url).join(", ")}` : ""));
+}
+
+/** Attach to a page that has no slabsGlobal to prepare, such as a tab window. */
+export async function attachTo(port, match, timeoutMs = 30000) {
+	const page = await waitForPage(port, match, timeoutMs);
+	return Cdp.connect(page.webSocketDebuggerUrl);
 }
 
 export class Cdp {
@@ -100,11 +130,17 @@ export class Cdp {
 		});
 	}
 
-	/** Returns the value, or throws with whatever the page threw. */
-	async evaluate(expression, { awaitPromise = false } = {}) {
+	/** A raw protocol command, for what the helpers below do not cover. */
+	command(method, params = {}) {
+		return this.#send(method, params);
+	}
+
+	/** Returns the value, or throws with whatever the page threw. contextId picks a world other than the page's. */
+	async evaluate(expression, { awaitPromise = false, contextId } = {}) {
 		const r = await this.#send("Runtime.evaluate", {
 			expression,
 			awaitPromise,
+			...(contextId ? { contextId } : {}),
 			returnByValue: true,
 			allowUnsafeEvalBlockedByCSP: true,
 		});
@@ -174,14 +210,29 @@ export class Cdp {
 			await sleep(500);
 		}
 		throw new Error(
-			"window.slabsGlobal never appeared on this page. If it is not the Streamlabs " +
-			"browser page, the suite's page url is wrong.");
+			"window.slabsGlobal never appeared. The main page must be top-level on the origin " +
+			"configured by SL_PLUGIN_DEFAULT_URL when OBS started.");
 	}
 
 	/** Call a plugin api function and get its reply back parsed. See inpage.js for the shape. */
 	call(fn, ...args) {
 		const argList = [JSON.stringify(fn), ...args.map((a) => JSON.stringify(a))].join(", ");
 		return this.evaluate(`__slt.call(${argList})`, { awaitPromise: true });
+	}
+
+	/** Like call(), on any global the plugin installs: "slabsGlobal" or "slabsTab". */
+	callOn(globalName, fn, ...args) {
+		const argList = [JSON.stringify(globalName), JSON.stringify(fn), ...args.map((a) => JSON.stringify(a))].join(", ");
+		return this.evaluate(`__slt.callOn(${argList})`, { awaitPromise: true });
+	}
+
+	/** Register a receiver that records every invocation; read it back with inbox(). */
+	listen(globalName, registerFn) {
+		return this.evaluate(`__slt.listen(${JSON.stringify(globalName)}, ${JSON.stringify(registerFn)})`);
+	}
+
+	inbox() {
+		return this.evaluate("__slt.inbox()");
 	}
 
 	close() {
