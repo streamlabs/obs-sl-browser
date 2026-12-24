@@ -337,10 +337,6 @@ private:
 		    std::filesystem::remove(finalPath_StackDmp, ec);
 		}
 
-		// Send the report before waiting for the user to dismiss the crash dialog.
-		if (!instance().m_errorMessage.empty())
-			MessageBoxA(NULL, instance().m_errorMessage.c_str(), instance().m_errorTitle.c_str(), MB_OK | MB_ICONERROR | MB_TASKMODAL);
-
 		// todo
 		
 		//int ret = MessageBoxA(NULL, instance().m_uploadMessage.c_str(), instance().m_uploadTitle.c_str(), MB_YESNO | MB_ICONQUESTION | MB_TASKMODAL);
@@ -561,14 +557,8 @@ private:
 
 	inline static thread_local CrashContext *t_crashContext = nullptr;
 
-	static void reportOnce(CrashContext &context)
+	static void attemptReport(const CrashContext &context)
 	{
-		if (context.reported)
-			return;
-		context.reported = true;
-		ULONGLONG notStarted = 0;
-		if (!instance().m_reportProgress.compare_exchange_strong(notStarted, GetTickCount64()))
-			return;
 		try
 		{
 			makeMinidump(context.exception, context.threadId);
@@ -581,13 +571,34 @@ private:
 
 	static void reportWithExceptionGuard(CrashContext &context)
 	{
+		bool reportStarted = false;
 		__try
 		{
-			reportOnce(context);
+			if (context.reported)
+				return;
+			context.reported = true;
+			ULONGLONG notStarted = 0;
+			if (!instance().m_reportProgress.compare_exchange_strong(notStarted, GetTickCount64()))
+				return;
+			reportStarted = true;
+			attemptReport(context);
 		}
 		__except (EXCEPTION_EXECUTE_HANDLER)
 		{
 			// A second hardware fault during reporting must not prevent process termination.
+		}
+
+		if (!reportStarted)
+			return;
+		__try
+		{
+			const auto &handler = instance();
+			if (!handler.m_errorMessage.empty())
+				MessageBoxA(NULL, handler.m_errorMessage.c_str(), handler.m_errorTitle.c_str(), MB_OK | MB_ICONERROR | MB_TASKMODAL);
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER)
+		{
+			// A dialog fault must not prevent process termination.
 		}
 	}
 
