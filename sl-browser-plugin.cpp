@@ -413,13 +413,8 @@ void obs_module_post_load(void)
 	// Streamlabs button to toggle visibility
 	QMainWindow * window = (QMainWindow *)obs_frontend_get_main_window();
 	QAction *action = new QAction("Streamlabs", window);
-	QObject::connect(action, &QAction::triggered, [=]() {
-
-		// Has to be run in a seperate thread because bringing to foreground will take over input msg and we're in the middle of using it
-		std::thread([&]() {
-			if (auto *client = GrpcPlugin::instance().getClient())
-				client->send_windowToggleVisibility();
-		}).detach();
+	QObject::connect(action, &QAction::triggered, []() {
+		GrpcPlugin::instance().toggleWindowVisibilityAsync();
 	});
 
 	window->menuBar()->addAction(action);
