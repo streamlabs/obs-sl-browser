@@ -5,8 +5,6 @@
 #include "SlBrowserWidget.h"
 
 #include <QApplication>
-#include <QThread>
-#include <QToolTip>
 #include "GrpcBrowser.h"
 #include "JavascriptApi.h"
 #include "SlBrowser.h"
@@ -23,130 +21,6 @@ static bool replyIfNotReady(const std::shared_ptr<BrowserElements> &elements, st
 		return false;
 
 	jsonOutput = Json(Json::object({{"error", "not ready"}})).dump();
-	return true;
-}
-
-bool BrowserClient::JS_BROWSER_RESIZE_BROWSER(CefRefPtr<CefBrowser> &browser, int32_t &funcId, const std::vector<CefRefPtr<CefValue>> &argsWithoutFunc, std::string &jsonOutput, std::string &internalMsgType)
-{
-	if (argsWithoutFunc.size() < 2)
-	{
-		jsonOutput = Json(Json::object({{"error", "Invalid parameters"}})).dump();
-		return true;
-	}
-
-	int w = argsWithoutFunc[0]->GetInt();
-	int h = argsWithoutFunc[1]->GetInt();
-
-	if (w < 200 || h < 200 || w > 8096 || h > 8096)
-	{
-		jsonOutput = Json(Json::object({{"error", "Invalid parameters"}})).dump();
-		return true;
-	}
-
-	auto elements = SlBrowser::instance().m_mainBrowser;
-	QMetaObject::invokeMethod(
-		qApp,
-		[elements, w, h]() {
-			if (!elements->closed && elements->widget)
-				elements->widget->resize(w, h);
-		},
-		Qt::QueuedConnection);
-
-	return true;
-}
-
-bool BrowserClient::JS_BROWSER_BRING_FRONT(CefRefPtr<CefBrowser> &browser, int32_t &funcId, const std::vector<CefRefPtr<CefValue>> &argsWithoutFunc, std::string &jsonOutput, std::string &internalMsgType)
-{
-	auto elements = SlBrowser::instance().m_mainBrowser;
-	QMetaObject::invokeMethod(
-		qApp,
-		[elements]() {
-			if (elements->closed || !elements->widget)
-				return;
-
-			HWND hwnd = HWND(elements->widget->winId());
-			if (::IsIconic(hwnd))
-				::ShowWindow(hwnd, SW_RESTORE);
-			WindowsFunctions::ForceForegroundWindow(hwnd);
-		},
-		Qt::QueuedConnection);
-
-	return true;
-}
-
-bool BrowserClient::JS_BROWSER_SET_WINDOW_POSITION(CefRefPtr<CefBrowser> &browser, int32_t &funcId, const std::vector<CefRefPtr<CefValue>> &argsWithoutFunc, std::string &jsonOutput, std::string &internalMsgType)
-{
-	if (argsWithoutFunc.size() < 2)
-	{
-		jsonOutput = Json(Json::object({{"error", "Invalid parameters"}})).dump();
-		return true;
-	}
-
-	int32_t x = argsWithoutFunc[0]->GetInt();
-	int32_t y = argsWithoutFunc[1]->GetInt();
-
-	auto elements = SlBrowser::instance().m_mainBrowser;
-	QMetaObject::invokeMethod(
-		qApp,
-		[elements, x, y]() {
-			if (!elements->closed && elements->widget)
-				elements->widget->move(x, y);
-		},
-		Qt::QueuedConnection);
-
-	return true;
-}
-
-bool BrowserClient::JS_BROWSER_SET_ALLOW_HIDE_BROWSER(CefRefPtr<CefBrowser> &browser, int32_t &funcId, const std::vector<CefRefPtr<CefValue>> &argsWithoutFunc, std::string &jsonOutput, std::string &internalMsgType)
-{
-	if (argsWithoutFunc.size() < 1)
-	{
-		jsonOutput = Json(Json::object({{"error", "Invalid parameters"}})).dump();
-		return true;
-	}
-
-	SlBrowser::instance().m_allowHideBrowser = argsWithoutFunc[0]->GetBool();
-
-	return true;
-}
-
-bool BrowserClient::JS_BROWSER_SET_HIDDEN_STATE(CefRefPtr<CefBrowser> &browser, int32_t &funcId, const std::vector<CefRefPtr<CefValue>> &argsWithoutFunc, std::string &jsonOutput, std::string &internalMsgType)
-{
-	if (argsWithoutFunc.size() < 1)
-	{
-		jsonOutput = Json(Json::object({{"error", "Invalid parameters"}})).dump();
-		return true;
-	}
-
-	const bool hidden = argsWithoutFunc[0]->GetBool();
-	auto elements = SlBrowser::instance().m_mainBrowser;
-	{
-		std::lock_guard<std::mutex> lock(elements->hiddenStateMutex);
-		++elements->pendingHiddenOperations;
-		elements->hidden = hidden;
-	}
-	QMetaObject::invokeMethod(
-		qApp,
-		[elements, hidden]() {
-			if (elements->closed || !elements->widget)
-			{
-				std::lock_guard<std::mutex> lock(elements->hiddenStateMutex);
-				--elements->pendingHiddenOperations;
-				return;
-			}
-
-			elements->widget->setHidden(hidden);
-			SlBrowser::instance().saveHiddenState(elements->widget->isHidden());
-			if (!elements->widget->isHidden())
-			{
-				HWND hwnd = HWND(elements->widget->winId());
-				WindowsFunctions::ForceForegroundWindow(hwnd);
-			}
-			std::lock_guard<std::mutex> lock(elements->hiddenStateMutex);
-			--elements->pendingHiddenOperations;
-		},
-		Qt::QueuedConnection);
-
 	return true;
 }
 

@@ -6,6 +6,10 @@ Test only: defining SL_PLUGIN_TEST_TAB_ORIGIN (scheme://host[:port]) adds that o
 
 Remote debugging is off by default. To debug the plugin's pages, set `SL_PLUGIN_REMOTE_DEBUGGING_PORT` to a port from 1024 to 65535 before launching OBS. In CMD, run `set "SL_PLUGIN_REMOTE_DEBUGGING_PORT=9223"` in the same window as `obs64.exe`; `setx` only affects future shells. Open `http://localhost:9223/json/list` to find the main page and each open app window, then use that page's DevTools link.
 
+When the Windows UI watchdog detects a stall, it gives the bundled `sl-browser.exe` helper up to two seconds to capture a temporary UI-thread minidump before displaying the Force Close prompt. Force-close reports use the Sentry tag `crash_reason:ui_watchdog_force_close` and include the time the prompt was open. The initial snapshot is attached as `ui-freeze.dmp` when available. It is discarded when the user declines or the UI recovers.
+
+On Windows, Streamlabs ties each crash report to the original exception thread and attempts one upload per crashing process. In stock OBS, the native crash handler runs before the Streamlabs upload. After the upload attempt, the crash path terminates the process with OBS's requested exit status and skips CRT and DLL teardown.
+
 ## Local Build Instructions
 
 1. Build OBS (clone recursive).

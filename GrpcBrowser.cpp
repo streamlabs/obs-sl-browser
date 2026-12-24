@@ -1,52 +1,64 @@
 #include "GrpcBrowser.h"
 #include "JavascriptApi.h"
 #include "SlBrowser.h"
-#include "WindowsFunctions.h"
 
+#include <include/base/cef_callback.h>
+#include <include/wrapper/cef_closure_task.h>
 #include <filesystem>
+#include <utility>
 
 /***
 * Server
 * Receiving messages from the plugin
 */
 
+static grpc::Status postBrowserTask(base::OnceClosure task)
+{
+	if (!SlBrowser::instance().isBrowserReady() || !CefPostTask(TID_UI, std::move(task)))
+		return grpc::Status(grpc::StatusCode::UNAVAILABLE, "CEF browser is unavailable");
+	return grpc::Status::OK;
+}
+
 class grpc_proxy_objImpl final : public grpc_proxy_obj::Service
 {
 	grpc::Status com_grpc_js_executeCallback(grpc::ServerContext *context, const grpc_js_api_ExecuteCallback *request, grpc_js_api_Reply *response) override
 	{
-		CefRefPtr<CefProcessMessage> msg = CefProcessMessage::Create("executeCallback");
-		CefRefPtr<CefListValue> execute_args = msg->GetArgumentList();
-		execute_args->SetInt(0, request->funcid());
-		execute_args->SetString(1, request->jsonstr());
-
-		if (auto ptr = SlBrowser::instance().m_mainBrowser->client->PopCallback(request->funcid()))
-		{
-			SendBrowserProcessMessage(ptr, PID_RENDERER, msg);
-		}
-		else
-		{
-			printf("com_grpc_js_executeCallback failed to find browser for function");
-		}
-
-		return grpc::Status::OK;
+		return postBrowserTask(base::BindOnce([](int functionId, const std::string &json) {
+			const auto &main = SlBrowser::instance().m_mainBrowser;
+			if (!main || !main->client)
+				return;
+			if (auto browser = main->client->PopCallback(functionId))
+			{
+				CefRefPtr<CefProcessMessage> msg = CefProcessMessage::Create("executeCallback");
+				auto args = msg->GetArgumentList();
+				args->SetInt(0, functionId);
+				args->SetString(1, json);
+				SendBrowserProcessMessage(browser, PID_RENDERER, msg);
+			}
+			else
+			{
+				printf("com_grpc_js_executeCallback failed to find browser for function\n");
+			}
+		}, request->funcid(), request->jsonstr()));
 	}
 
 	grpc::Status com_grpc_run_javascriptOnBrowser(grpc::ServerContext *context, const grpc_run_javascriptOnBrowser *request, grpc_empty_Reply *response) override
 	{
-		CefRefPtr<CefProcessMessage> msg = CefProcessMessage::Create("executeJavascript");
-		CefRefPtr<CefListValue> execute_args = msg->GetArgumentList();
-		execute_args->SetString(0, request->str());
-
-		if (auto ptr = SlBrowser::instance().m_mainBrowser->client->GetMostRecentRenderKnown())
-		{
-			SendBrowserProcessMessage(ptr, PID_RENDERER, msg);
-		}
-		else
-		{
-			printf("com_grpc_run_javascriptOnBrowser failed to a suitable browser for function");
-		}
-
-		return grpc::Status::OK;
+		return postBrowserTask(base::BindOnce([](const std::string &script) {
+			const auto &main = SlBrowser::instance().m_mainBrowser;
+			if (!main || !main->client)
+				return;
+			if (auto browser = main->client->GetMostRecentRenderKnown())
+			{
+				CefRefPtr<CefProcessMessage> msg = CefProcessMessage::Create("executeJavascript");
+				msg->GetArgumentList()->SetString(0, script);
+				SendBrowserProcessMessage(browser, PID_RENDERER, msg);
+			}
+			else
+			{
+				printf("com_grpc_run_javascriptOnBrowser failed to find a suitable browser\n");
+			}
+		}, request->str()));
 	}
 
 	grpc::Status com_grpc_obs_event(grpc::ServerContext *context, const grpc_obs_event *request, grpc_empty_Reply *response) override
@@ -57,33 +69,8 @@ class grpc_proxy_objImpl final : public grpc_proxy_obj::Service
 
 	grpc::Status com_grpc_window_toggleVisibility(grpc::ServerContext *context, const grpc_window_toggleVisibility *request, grpc_empty_Reply *response) override
 	{
-		// If hidden
-		if (SlBrowser::instance().m_mainBrowser->widget->isHidden())
-		{
-			// Main page isn't loading and it also failed
-			if (!SlBrowser::instance().getMainLoadingInProgress() && !SlBrowser::instance().getMainPageSuccess())
-			{
-				// Attempt load default URL again
-				SlBrowser::instance().setMainLoadingInProgress(true);
-
-				if (auto browser = SlBrowser::instance().m_mainBrowser->browser)
-				{
-					if (auto frame = SlBrowser::instance().m_mainBrowser->browser->GetMainFrame())
-						frame->LoadURL(SlBrowser::getDefaultUrl());
-				}
-			}
-
-			// Swap hidden state
-			SlBrowser::instance().m_mainBrowser->widget->setHidden(!SlBrowser::instance().m_mainBrowser->widget->isHidden());
-		}
-
-		if (!SlBrowser::instance().m_mainBrowser->widget->isHidden())
-		{
-			HWND hwnd = HWND(SlBrowser::instance().m_mainBrowser->widget->winId());
-			WindowsFunctions::ForceForegroundWindow(hwnd);
-		}
-
-		SlBrowser::instance().saveHiddenState(SlBrowser::instance().m_mainBrowser->widget->isHidden());
+		if (!SlBrowser::instance().showWindowFromPlugin())
+			return grpc::Status(grpc::StatusCode::UNAVAILABLE, "Browser window is shutting down");
 		return grpc::Status::OK;
 	}
 };

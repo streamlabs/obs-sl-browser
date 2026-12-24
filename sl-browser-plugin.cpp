@@ -175,6 +175,55 @@ bool obs_module_load(void)
 	return true;
 }
 
+static std::wstring get_browser_process_path()
+{
+	std::error_code absoluteEc;
+	const std::filesystem::path absolute_path = std::filesystem::absolute(WindowsFunctions::PathFromUtf8(obs_get_module_binary_path(obs_current_module())), absoluteEc);
+
+	if (absolute_path.empty())
+		return {};
+	blog(LOG_ERROR, "[SL_PLUGIN]: obs_module_post_load Module path: %s", WindowsFunctions::PathToUtf8(absolute_path).c_str());
+	std::filesystem::path process_dir = absolute_path.parent_path();
+	if (obs_module_t *browser_module = obs_get_module("obs-browser"))
+	{
+		if (const char *browser_path = obs_get_module_binary_path(browser_module))
+		{
+			const auto browser_dir = WindowsFunctions::PathFromUtf8(browser_path).parent_path();
+			std::error_code existsError;
+			if (!browser_dir.empty() && std::filesystem::exists(browser_dir / "sl-browser.exe", existsError))
+				process_dir = browser_dir;
+		}
+	}
+	return (process_dir / "sl-browser.exe").wstring();
+}
+
+static std::wstring get_obs_binary_directory()
+{
+	std::wstring obs_exe_path(MAX_PATH, L'\0');
+	DWORD obs_exe_path_length = 0;
+	for (;;)
+	{
+		obs_exe_path_length = GetModuleFileNameW(nullptr, obs_exe_path.data(), static_cast<DWORD>(obs_exe_path.size()));
+		if (obs_exe_path_length == 0 || obs_exe_path_length < obs_exe_path.size())
+			break;
+		if (obs_exe_path.size() >= 32768)
+		{
+			SetLastError(ERROR_INSUFFICIENT_BUFFER);
+			obs_exe_path_length = 0;
+			break;
+		}
+		obs_exe_path.resize(obs_exe_path.size() * 2);
+	}
+	if (obs_exe_path_length == 0)
+	{
+		const DWORD path_error = GetLastError();
+		blog(LOG_ERROR, "[SL_PLUGIN]: Could not determine the OBS executable directory, error %lu", path_error);
+		return {};
+	}
+	obs_exe_path.resize(obs_exe_path_length);
+	return std::filesystem::path(obs_exe_path).parent_path().wstring();
+}
+
 void obs_module_post_load(void)
 {
 	/***
@@ -240,12 +289,32 @@ void obs_module_post_load(void)
 	if (!roamingPath.empty())
 		CrashHandler::instance().addLogfilePath(roamingPath / L"StreamlabsOBS_CEF_Cache" / L"cef.log");
 
+	if (obs_module_t *obsBrowserModule = obs_get_module("obs-browser"))
+	{
+		BPtr<char> obsBrowserLogRel = obs_module_get_config_path(obsBrowserModule, "debug.log");
+		BPtr<char> obsBrowserLogUtf8 = obsBrowserLogRel ? os_get_abs_path_ptr(obsBrowserLogRel) : nullptr;
+
+		if (obsBrowserLogUtf8)
+			CrashHandler::instance().addLogfilePath(WindowsFunctions::PathFromUtf8(obsBrowserLogUtf8));
+	}
+
 	/***
 	* Plugin begnis
 	*/
 
 	QtGuiModifications::instance();
-	PluginJsHandler::instance().start();
+	std::wstring process_path;
+	std::wstring obs_binary_dir;
+	try
+	{
+		process_path = get_browser_process_path();
+		obs_binary_dir = get_obs_binary_directory();
+	}
+	catch (const std::filesystem::filesystem_error &e)
+	{
+		blog(LOG_ERROR, "[SL_PLUGIN]: Could not resolve browser process paths: %s", e.what());
+	}
+	PluginJsHandler::instance().start(process_path, obs_binary_dir);
 	ObsEvents::instance().start();
 
 	obs_frontend_add_event_callback(PluginJsHandler::instance().handle_obs_frontend_event, nullptr);
@@ -291,48 +360,8 @@ void obs_module_post_load(void)
 	{
 		try
 		{
-			std::error_code absoluteEc;
-			const std::filesystem::path absolute_path = std::filesystem::absolute(WindowsFunctions::PathFromUtf8(obs_get_module_binary_path(obs_current_module())), absoluteEc);
-
-			if (absolute_path.empty())
-				return;
-			blog(LOG_ERROR, "[SL_PLUGIN]: obs_module_post_load Module path: %s", WindowsFunctions::PathToUtf8(absolute_path).c_str());
-			std::filesystem::path process_dir = absolute_path.parent_path();
-			if (obs_module_t *browser_module = obs_get_module("obs-browser"))
+			if (!process_path.empty() && !obs_binary_dir.empty())
 			{
-				if (const char *browser_path = obs_get_module_binary_path(browser_module))
-				{
-					const auto browser_dir = std::filesystem::u8path(browser_path).parent_path();
-					if (std::filesystem::exists(browser_dir / "sl-browser.exe"))
-						process_dir = browser_dir;
-				}
-			}
-			std::wstring process_path = (process_dir / "sl-browser.exe").wstring();
-			std::wstring obs_exe_path(MAX_PATH, L'\0');
-			DWORD obs_exe_path_length = 0;
-			for (;;)
-			{
-				obs_exe_path_length = GetModuleFileNameW(nullptr, obs_exe_path.data(), static_cast<DWORD>(obs_exe_path.size()));
-				if (obs_exe_path_length == 0 || obs_exe_path_length < obs_exe_path.size())
-					break;
-				if (obs_exe_path.size() >= 32768)
-				{
-					SetLastError(ERROR_INSUFFICIENT_BUFFER);
-					obs_exe_path_length = 0;
-					break;
-				}
-				obs_exe_path.resize(obs_exe_path.size() * 2);
-			}
-			if (obs_exe_path_length == 0)
-			{
-				const DWORD path_error = GetLastError();
-				blog(LOG_ERROR, "[SL_PLUGIN]: Could not determine the OBS executable directory, error %lu", path_error);
-				SetLastError(path_error);
-			}
-			else
-			{
-				obs_exe_path.resize(obs_exe_path_length);
-				const std::wstring obs_binary_dir = std::filesystem::path(obs_exe_path).parent_path().wstring();
 				std::wstring startparams = L"sl-browser " + std::to_wstring(GetCurrentProcessId()) + L" " + std::to_wstring(myListenPort) + L" " + std::to_wstring(targetListenPort);
 				blog(LOG_ERROR, "[SL_PLUGIN]: obs_module_post_load process_path: %s", WindowsFunctions::PathToUtf8(process_path).c_str());
 				blog(LOG_ERROR, "[SL_PLUGIN]: obs_module_post_load startparams: %ls", startparams.c_str());
@@ -386,13 +415,8 @@ void obs_module_post_load(void)
 	// Streamlabs button to toggle visibility
 	QMainWindow * window = (QMainWindow *)obs_frontend_get_main_window();
 	QAction *action = new QAction("Streamlabs", window);
-	QObject::connect(action, &QAction::triggered, [=]() {
-
-		// Has to be run in a seperate thread because bringing to foreground will take over input msg and we're in the middle of using it
-		std::thread([&]() {
-			if (auto *client = GrpcPlugin::instance().getClient())
-				client->send_windowToggleVisibility();
-		}).detach();
+	QObject::connect(action, &QAction::triggered, []() {
+		GrpcPlugin::instance().toggleWindowVisibilityAsync();
 	});
 
 	window->menuBar()->addAction(action);

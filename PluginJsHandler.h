@@ -20,7 +20,7 @@ class QTimer;
 class PluginJsHandler
 {
 public:
-	void start();
+	void start(const std::wstring &browserPath, const std::wstring &obsBinaryDirectory);
 	void stop();
 	void pushApiRequest(const std::string &funcName, const std::string &params);
 	void executeApiRequest(const std::string &funcName, const std::string &params);
@@ -43,7 +43,7 @@ private:
 	~PluginJsHandler();
 
 	void workerThread();
-	void freezeCheckThread();
+	void freezeCheckThread(DWORD uiThreadId, const std::wstring &browserPath, const std::wstring &obsBinaryDirectory);
 
 	void JS_QUERY_DOCKS(const json11::Json &params, std::string &out_jsonReturn);
 	void JS_DOCK_EXECUTEJAVASCRIPT(const json11::Json &params, std::string &out_jsonReturn);

@@ -505,8 +505,10 @@ namespace WindowsFunctions
 			// Open HTTP resource
 			if (HINTERNET handle = ::InternetOpenA("HTTP", INTERNET_OPEN_TYPE_PRECONFIG, 0, 0, 0))
 			{
-				// Setup timeout
-				if (::InternetSetOptionA(handle, INTERNET_OPTION_CONNECT_TIMEOUT, &a_nTimeoutMS, sizeof(DWORD)))
+				// Apply the request timeout to each network operation.
+				if (::InternetSetOptionA(handle, INTERNET_OPTION_CONNECT_TIMEOUT, &a_nTimeoutMS, sizeof(DWORD)) &&
+				    ::InternetSetOptionA(handle, INTERNET_OPTION_SEND_TIMEOUT, &a_nTimeoutMS, sizeof(DWORD)) &&
+				    ::InternetSetOptionA(handle, INTERNET_OPTION_RECEIVE_TIMEOUT, &a_nTimeoutMS, sizeof(DWORD)))
 				{
 					// Connect to server
 					if (HINTERNET session = ::InternetConnectA(handle, serverName.c_str(), uri.nPort, username.c_str(), password.c_str(), INTERNET_SERVICE_HTTP, 0, 0))

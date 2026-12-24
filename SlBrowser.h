@@ -10,6 +10,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <vector>
 
 // What a tab window is made with, beyond its uid and url
 struct TabWindowOptions
@@ -58,14 +59,6 @@ struct BrowserElements
 
 	// The user or the tab's page closed it, so main is told once it is gone
 	std::atomic<bool> notifyClosed = false;
-
-	static void queueCleanupQtObj(QWidget *widget)
-	{
-		if (widget != nullptr)
-		{
-			QMetaObject::invokeMethod(widget, "deleteLater", Qt::QueuedConnection);
-		}
-	}
 };
 
 class SlBrowser
@@ -74,7 +67,6 @@ public:
 	SlBrowser(const SlBrowser &) = delete;
 	SlBrowser &operator=(const SlBrowser &) = delete;
 
-public:
 	void run(int argc, char *argv[]);
 	static std::string getDefaultUrl();
 	static std::string getApiOrigin();
@@ -90,6 +82,12 @@ public:
 	void setMainLoadingInProgress(const bool b) { m_mainLoadingInProgress = b; }
 	void saveHiddenState(const bool b) const;
 	void createCefBrowser(const int32_t uuid, std::shared_ptr<BrowserElements> browserElements, const std::string &url, const bool startHidden, const bool keepOnTop);
+
+	using WindowTask = std::function<void(QWidget &)>;
+	bool postWindowTask(WindowTask task);
+	bool showWindowFromPlugin();
+	static void activateWindow(QWidget &window);
+	bool isBrowserReady() const { return m_browserReady; }
 
 	bool getSavedHiddenState() const;
 	bool getMainPageSuccess() const { return m_mainPageSuccess; }
@@ -125,6 +123,8 @@ private:
 	bool browserInit();
 	void browserShutdown();
 	void browserManagerThread();
+	void finishWindowStartup(SlBrowserWidget &widget);
+	void stopWindowTasks();
 
 	std::string registerBrowser(const int32_t uuid, std::shared_ptr<BrowserElements> browserElements);
 
@@ -141,8 +141,14 @@ private:
 
 	bool m_mainPageSuccess = false;
 	bool m_mainLoadingInProgress = false;
-	bool m_cefCreated = false;
 	std::filesystem::path m_cefCachePath;
+	std::atomic<bool> m_browserReady = false;
+
+	// Serialize posting with startup and shutdown of the Qt receiver.
+	std::mutex m_windowMutex;
+	std::vector<WindowTask> m_pendingWindowTasks;
+	bool m_windowReady = false;
+	std::atomic<bool> m_windowClosing = false;
 
 	std::mutex m_mutex;
 	std::string m_lastError;

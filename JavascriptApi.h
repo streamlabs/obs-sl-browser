@@ -184,10 +184,10 @@ public:
 	static constexpr const char *kTestTabProfileDelayDirPrefix = "app-slt-delay-";
 
 	// Control over the plugin/OBS side
-	static std::map<std::string, JSFuncs> &getPluginFunctionNames()
+	static const std::map<std::string, JSFuncs> &getPluginFunctionNames()
 	{
 		// None of the api function belows are blocking, they return immediatelly, but can accept a function as arg1 thats invoked when work is complete, which should allow await/promise structure
-		static std::map<std::string, JSFuncs> names =
+		static const std::map<std::string, JSFuncs> names =
 		{
 			/***
 			* Docks
@@ -940,10 +940,10 @@ public:
 	}
 
 	// Control over our the browser
-	static std::map<std::string, JSFuncs> &getBrowserFunctionNames()
+	static const std::map<std::string, JSFuncs> &getBrowserFunctionNames()
 	{
 		// None of the api function belows are blocking, they return immediatelly, but can accept a function as arg1 thats invoked when work is complete, which should allow await/promise structure
-		static std::map<std::string, JSFuncs> names =
+		static const std::map<std::string, JSFuncs> names =
 		{
 			/**
 			* Browser Window
@@ -1068,10 +1068,10 @@ public:
 		return names;
 	}
 
-	static std::map<std::string, JSFuncs> &getBrowserTabsFunctionNames()
+	static const std::map<std::string, JSFuncs> &getBrowserTabsFunctionNames()
 	{
 		// None of the api function belows are blocking, they return immediatelly, but can accept a function as arg1 thats invoked when work is complete, which should allow await/promise structure
-		static std::map<std::string, JSFuncs> names =
+		static const std::map<std::string, JSFuncs> names =
 		{
 			/**
 			* Browser Tabs
@@ -1097,20 +1097,20 @@ public:
 
 	static bool isPluginFunctionName(const std::string &str)
 	{
-		auto ref = getPluginFunctionNames();
-		return ref.find(str) != ref.end();
+		const auto &names = getPluginFunctionNames();
+		return names.find(str) != names.end();
 	}
 
 	static bool isBrowserFunctionName(const std::string &str)
 	{
-		auto ref = getBrowserFunctionNames();
-		return ref.find(str) != ref.end();
+		const auto &names = getBrowserFunctionNames();
+		return names.find(str) != names.end();
 	}
 
 	static bool isBrowserTabFunctionName(const std::string &str)
 	{
-		auto ref = getBrowserTabsFunctionNames();
-		return ref.find(str) != ref.end();
+		const auto &names = getBrowserTabsFunctionNames();
+		return names.find(str) != names.end();
 	}
 
 	// tabs_*, tab_* and events_* drive windows, the app channel and the obs event stream, so only a page's own main frame may call them
@@ -1118,22 +1118,16 @@ public:
 
 	static JSFuncs getFunctionId(const std::string &funcName)
 	{
-		auto ref = getPluginFunctionNames();
-		auto itr = ref.find(funcName);
-
-		if (itr != ref.end())
+		const auto &pluginNames = getPluginFunctionNames();
+		if (const auto itr = pluginNames.find(funcName); itr != pluginNames.end())
 			return itr->second;
 
-		ref = getBrowserFunctionNames();
-		itr = ref.find(funcName);
-
-		if (itr != ref.end())
+		const auto &browserNames = getBrowserFunctionNames();
+		if (const auto itr = browserNames.find(funcName); itr != browserNames.end())
 			return itr->second;
 
-		ref = getBrowserTabsFunctionNames();
-		itr = ref.find(funcName);
-
-		if (itr != ref.end())
+		const auto &tabNames = getBrowserTabsFunctionNames();
+		if (const auto itr = tabNames.find(funcName); itr != tabNames.end())
 			return itr->second;
 
 		return JS_INVALID;

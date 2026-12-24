@@ -2,7 +2,6 @@ cmake_minimum_required(VERSION 3.28...3.31)
 
 find_package(CEF REQUIRED)
 find_package(ZLIB REQUIRED)
-find_package(Detours REQUIRED)
 
 find_package(Qt6 REQUIRED Widgets)
 
@@ -93,7 +92,6 @@ target_compile_features(sl-browser PRIVATE cxx_std_20)
 
 target_link_libraries(sl-browser PRIVATE CEF::Wrapper CEF::Library d3d11 dxgi)
 target_link_libraries(sl-browser PRIVATE Qt::Widgets Qt::Core Qt::Gui)
-target_link_libraries(sl-browser PRIVATE Detours::Detours)
 
 target_link_libraries(sl-browser PRIVATE 
 	  papi_grpc_proto
@@ -159,7 +157,6 @@ target_sources(
 
 target_link_libraries(sl-browser-plugin PRIVATE OBS::libobs OBS::frontend-api)
 target_link_libraries(sl-browser-plugin PRIVATE Advapi32)
-target_link_libraries(sl-browser-plugin PRIVATE Detours::Detours)
 target_link_libraries(sl-browser-plugin PRIVATE ZLIB::ZLIB)
 target_link_libraries(sl-browser-plugin PRIVATE Qt::Widgets)
 target_link_libraries(sl-browser-plugin PRIVATE Qt::Core)
