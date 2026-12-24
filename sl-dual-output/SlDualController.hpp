@@ -133,6 +133,9 @@ private: // event details
 	// Safe to call repeatedly; used at init, FINISHED_LOADING and collection changes, since the frontend owns canvas lifetime per collection.
 	void ensureCanvas();
 
+	// Tells the facade's callback when availability or its error changed since the last call, so repeated settle points stay quiet.
+	void publishAvailability(const std::string &error = {});
+
 private: // main stream attempt
 	// OBSBasic's StreamingPreparing / StreamingStopped(bool) are Qt signals the frontend API does not expose.
 	void connectMainStreamSignals();
@@ -234,6 +237,8 @@ private:
 	bool m_loadCallbackSeen = true;
 	// Set from STREAMING_STARTING and cleared at STOPPED, covering the window obs_frontend_streaming_active() misses.
 	bool m_mainStreamStarting = false;
+	bool m_publishedAvailable = false;
+	std::string m_publishedError;
 	// Set from StreamingPreparing, which fires before OBS reads the canvas claim and the GoLive request goes out.
 	bool m_mainStreamPreparing = false;
 	enum class MainRoute
