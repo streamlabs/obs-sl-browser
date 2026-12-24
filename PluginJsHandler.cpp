@@ -7,6 +7,7 @@
 #include "GrpcPlugin.h"
 #include "WebServer.h"
 #include "WindowsFunctions.h"
+#include "CrashHandler.h"
 #include "SlDockEventFilter.h"
 
 // Windows
@@ -101,6 +102,28 @@ bool isTransitionType(const std::string &id)
 			return true;
 	}
 	return false;
+}
+
+// Unlike QObject::findChildren, skips the nullptr slots a parent leaves in its children list while deleting them.
+template<typename T> void collectDescendants(const QObject *parent, QList<T> &out)
+{
+	for (QObject *child : parent->children())
+	{
+		if (!child)
+			continue;
+
+		if (T match = qobject_cast<T>(child))
+			out.append(match);
+
+		collectDescendants(child, out);
+	}
+}
+
+template<typename T> QList<T> findDescendants(const QObject *parent)
+{
+	QList<T> out;
+	collectDescendants(parent, out);
+	return out;
 }
 } // namespace
 
@@ -228,8 +251,12 @@ QDockWidget* PluginJsHandler::findDock(const std::string &objectName)
 {
 	QMainWindow* mainWindow = (QMainWindow *)obs_frontend_get_main_window();
 
+	// Null once OBS has torn down the frontend API at shutdown, while queued calls can still run.
+	if (!mainWindow)
+		return nullptr;
+
 	// Note: Be careful about when and where this is called per thread safety with qt
-	QList<QDockWidget *> docks = mainWindow->findChildren<QDockWidget *>();
+	QList<QDockWidget *> docks = findDescendants<QDockWidget *>(mainWindow);
 	foreach(QDockWidget * dock, docks)
 	{
 		if (dock->objectName().toStdString() == objectName)
@@ -244,7 +271,7 @@ static long long nowMs()
 	return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-void PluginJsHandler::start()
+void PluginJsHandler::start(const std::wstring &browserPath, const std::wstring &obsBinaryDirectory)
 {
 	m_running = true;
 	m_workerThread = std::thread(&PluginJsHandler::workerThread, this);
@@ -255,7 +282,8 @@ void PluginJsHandler::start()
 	QObject::connect(m_uiHeartbeatTimer, &QTimer::timeout, m_uiHeartbeatTimer, [this]() { m_lastUiHeartbeatMs = nowMs(); });
 	m_uiHeartbeatTimer->start(1000);
 
-	m_freezeCheckThread = std::thread(&PluginJsHandler::freezeCheckThread, this);
+	m_freezeCheckThread = std::thread(&PluginJsHandler::freezeCheckThread, this, GetCurrentThreadId(),
+					  browserPath, obsBinaryDirectory);
 
 	signal_handler_connect(obs_get_signal_handler(), "source_remove", onDetachedSourceRemove, this);
 }
@@ -378,7 +406,8 @@ void CALLBACK freezePromptTimer(HWND, UINT, UINT_PTR, DWORD)
 }
 }
 
-void PluginJsHandler::freezeCheckThread()
+void PluginJsHandler::freezeCheckThread(DWORD uiThreadId, const std::wstring &browserPath,
+					const std::wstring &obsBinaryDirectory)
 {
 	while (m_running)
 	{
@@ -386,9 +415,14 @@ void PluginJsHandler::freezeCheckThread()
 		{
 			blog(LOG_ERROR, "PluginJsHandler::freezeCheckThread - UI seems frozen.");
 
+			CrashHandler::FreezeReport report(uiThreadId, browserPath, obsBinaryDirectory);
+			if (!m_running || nowMs() - m_lastUiHeartbeatMs <= kFrozenMs)
+				continue;
+
 			FreezePrompt prompt{m_running, m_lastUiHeartbeatMs};
 			t_freezePrompt = &prompt;
 			const UINT_PTR timer = SetTimer(nullptr, 0, 250, freezePromptTimer);
+			const long long promptStartedMs = nowMs();
 			int result = MessageBoxA(0, "The UI is not responding.\nForce OBS to close? A crash report will be written.", "Frozen", MB_YESNO | MB_ICONERROR);
 			KillTimer(nullptr, timer);
 			t_freezePrompt = nullptr;
@@ -410,12 +444,11 @@ void PluginJsHandler::freezeCheckThread()
 					continue;
 				}
 
-				// Try to invoke crash handler (works often enough to get reports we need)
-				*((unsigned int *)0) = 0xDEAD;
-				abort();
+				report.forceClose(nowMs() - promptStartedMs);
 			}
 
 			// Keep monitoring, but don't ask again until this freeze is over.
+			report.discardSnapshot();
 			while (m_running && nowMs() - m_lastUiHeartbeatMs > kFrozenMs)
 				std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
@@ -678,14 +711,14 @@ void PluginJsHandler::JS_QT_GET_COOKIE_VALUE(const json11::Json &params, std::st
 	QMetaObject::invokeMethod(
 		mainWindow,
 		[mainWindow, &mgr, &class_name, cookie_name]() {
-			for (auto *w : mainWindow->findChildren<QWidget *>())
+			for (auto *w : findDescendants<QWidget *>(mainWindow))
 			{
 				if (std::string(w->metaObject()->className()) != class_name)
 					continue;
 
 				QCefWidgetInternal *cefWidget = nullptr;
 
-				for (auto *child : w->findChildren<QWidget *>())
+				for (auto *child : findDescendants<QWidget *>(w))
 				{
 					if (std::string(child->metaObject()->className()) == "QCefWidgetInternal")
 					{
@@ -1005,7 +1038,7 @@ void PluginJsHandler::JS_QUERY_DOCKS(const Json &params, std::string &out_jsonRe
 		[mainWindow, &out_jsonReturn]() {
 			std::vector<Json> dockInfo;
 
-			QList<QDockWidget *> docks = mainWindow->findChildren<QDockWidget *>();
+			QList<QDockWidget *> docks = findDescendants<QDockWidget *>(mainWindow);
 			foreach(QDockWidget * dock, docks)
 			{
 				bool isSlabs = false;
@@ -1067,7 +1100,7 @@ void PluginJsHandler::JS_DOCK_SWAP(const Json &params, std::string &out_jsonRetu
 			QDockWidget *dock1 = nullptr;
 			QDockWidget *dock2 = nullptr;
 
-			QList<QDockWidget *> docks = mainWindow->findChildren<QDockWidget *>();
+			QList<QDockWidget *> docks = findDescendants<QDockWidget *>(mainWindow);
 			foreach(QDockWidget * dock, docks)
 			{
 				if (dock->objectName().toStdString() == objectName1)
@@ -1139,7 +1172,7 @@ void PluginJsHandler::JS_DOCK_SETAREA(const Json &params, std::string &out_jsonR
 		mainWindow,
 		[mainWindow, objectName, areaMask, &out_jsonReturn]() {
 			// Find the panel by name (assuming the name is stored as a property)
-			QList<QDockWidget *> docks = mainWindow->findChildren<QDockWidget *>();
+			QList<QDockWidget *> docks = findDescendants<QDockWidget *>(mainWindow);
 			foreach(QDockWidget * dock, docks)
 			{
 				if (dock->objectName().toStdString() == objectName)
@@ -1367,7 +1400,7 @@ void PluginJsHandler::JS_TOGGLE_DOCK_VISIBILITY(const Json &params, std::string 
 	QMetaObject::invokeMethod(
 		mainWindow,
 		[mainWindow, visible, objectName, &out_jsonReturn]() {
-			QList<QDockWidget *> docks = mainWindow->findChildren<QDockWidget *>();
+			QList<QDockWidget *> docks = findDescendants<QDockWidget *>(mainWindow);
 			foreach(QDockWidget * dock, docks)
 			{
 				if (dock->objectName().toStdString() == objectName)
@@ -1398,7 +1431,7 @@ void PluginJsHandler::JS_DOCK_SETTITLE(const json11::Json &params, std::string &
 	QMetaObject::invokeMethod(
 		mainWindow,
 		[mainWindow, newTitle, objectName, &out_jsonReturn]() {
-			QList<QDockWidget *> docks = mainWindow->findChildren<QDockWidget *>();
+			QList<QDockWidget *> docks = findDescendants<QDockWidget *>(mainWindow);
 			foreach(QDockWidget * dock, docks)
 			{
 				if (dock->objectName().toStdString() == objectName)
@@ -1779,7 +1812,7 @@ void PluginJsHandler::JS_OBS_REMOVE_TRANSITION(const json11::Json &params, std::
 			}
 						
 			// TODO: OBS needs frontend support for this, I'm looking for their transitions widget and manipulating it here with duplicated code from the UI
-			QList<QWidget *> allWidgets = mainWindow->findChildren<QWidget *>();
+			QList<QWidget *> allWidgets = findDescendants<QWidget *>(mainWindow);
 			foreach(QWidget * widget, allWidgets)
 			{
 				if (widget->objectName().toStdString() == "transitions")
@@ -1888,7 +1921,7 @@ void PluginJsHandler::JS_OBS_ADD_TRANSITION(const json11::Json& params, std::str
 			}
 
 			// TODO: OBS needs frontend support for this, I'm looking for their transitions widget and manipulating it here with duplicated code from the UI
-			QList<QWidget *> allWidgets = mainWindow->findChildren<QWidget *>();
+			QList<QWidget *> allWidgets = findDescendants<QWidget *>(mainWindow);
 			foreach(QWidget * widget, allWidgets)
 			{
 				if (widget->objectName().toStdString() == "transitions")
@@ -5367,7 +5400,7 @@ void PluginJsHandler::onWmClose()
 	QMetaObject::invokeMethod(
 		mainWindow,
 		[mainWindow]() {
-			QList<QDockWidget *> docks = mainWindow->findChildren<QDockWidget *>();
+			QList<QDockWidget *> docks = findDescendants<QDockWidget *>(mainWindow);
 			for (auto *dock : docks)
 			{
 				if (dock->property("isSlabs").isValid())
@@ -5388,8 +5421,7 @@ void PluginJsHandler::saveSlabsBrowserDocks()
 		mainWindow,
 		[mainWindow, this]() {
 			Json::array jarray;
-			QMainWindow *mainWindow = (QMainWindow *)obs_frontend_get_main_window();
-			QList<QDockWidget *> docks = mainWindow->findChildren<QDockWidget *>();
+			QList<QDockWidget *> docks = findDescendants<QDockWidget *>(mainWindow);
 
 			foreach(QDockWidget * dock, docks)
 			{

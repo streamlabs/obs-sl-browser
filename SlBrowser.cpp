@@ -6,6 +6,7 @@
 #include "WindowsFunctions.h"
 
 #include <functional>
+#include <utility>
 #include <sstream>
 #include <thread>
 #include <mutex>
@@ -17,6 +18,7 @@
 #include <ctime>
 
 #include <QTimer>
+#include <QMetaObject>
 #include <QPointer>
 #include <QVBoxLayout>
 #include <QDialog>
@@ -54,7 +56,8 @@ SlBrowser::~SlBrowser() {}
 
 BrowserElements::~BrowserElements()
 {
-	CefPostTask(TID_UI, base::BindOnce(&queueCleanupQtObj, widget));
+	if (widget)
+		QMetaObject::invokeMethod(widget, "deleteLater", Qt::QueuedConnection);
 }
 
 void SlBrowser::run(int argc, char *argv[])
@@ -87,6 +90,7 @@ void SlBrowser::run(int argc, char *argv[])
 	}
 
 	QApplication a(argc, argv);
+	QObject::connect(&a, &QCoreApplication::aboutToQuit, &a, [this]() { stopWindowTasks(); });
 
 	// Create CEF Browser
 	auto manager_thread = thread(&SlBrowser::browserManagerThread, this);
@@ -113,7 +117,8 @@ void SlBrowser::run(int argc, char *argv[])
 	std::thread(DebugInputThread).detach();
 
 	// Run Qt Application
-	int result = a.exec();
+	a.exec();
+	stopWindowTasks();
 }
 
 /*static*/
@@ -395,13 +400,19 @@ void SlBrowser::createCefBrowser(const int32_t uuid, std::shared_ptr<BrowserElem
 
 	browserElements->widget->setElements(browserElements);
 
-	CefPostTask(TID_UI, base::BindOnce(&createCefBrowser_internal, browserElements, url, startHidden, keepOnTop));
+	if (!CefPostTask(TID_UI, base::BindOnce(&createCefBrowser_internal, browserElements, url, startHidden, keepOnTop)))
+	{
+		printf("sl-proxy: could not post browser creation to CEF\n");
+		stopWindowTasks();
+	}
 }
 
 std::string SlBrowser::createTabWindow(const int32_t uid, const std::string &url, TabWindowOptions options)
 {
 	if (uid == 0)
 		return "uid 0 is the main browser";
+	if (m_windowClosing)
+		return "the browser window is unavailable";
 
 	// Reserved now so a duplicate uid is rejected in the reply; the widget has to be built on the Qt thread
 	auto elements = std::make_shared<BrowserElements>();
@@ -414,7 +425,7 @@ std::string SlBrowser::createTabWindow(const int32_t uid, const std::string &url
 	if (!err.empty())
 		return err;
 
-	QMetaObject::invokeMethod(
+	const bool posted = QMetaObject::invokeMethod(
 		qApp,
 		[elements, url, startHidden = options.startHidden, title = std::move(options.title), iconPath = std::move(options.iconPath)]() {
 			if (elements->closed)
@@ -435,9 +446,19 @@ std::string SlBrowser::createTabWindow(const int32_t uid, const std::string &url
 			else
 				elements->widget->showMinimized();
 
-			CefPostTask(TID_UI, base::BindOnce(&createCefBrowser_internal, elements, url, startHidden, false));
+			if (!CefPostTask(TID_UI, base::BindOnce(&createCefBrowser_internal, elements, url, startHidden, false)))
+				SlBrowser::instance().queueDestroyCefBrowser(elements->uid, elements);
 		},
 		Qt::QueuedConnection);
+
+	if (!posted)
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		auto registered = m_browsers.find(uid);
+		if (registered != m_browsers.end() && registered->second == elements)
+			m_browsers.erase(registered);
+		return "the browser window is unavailable";
+	}
 
 	return "";
 }
@@ -489,7 +510,7 @@ void SlBrowser::attachCefBrowser(std::shared_ptr<BrowserElements> browserElement
 
 	// A keyed profile may have been initializing while the widget was resized.
 	// Capture its native handle and current geometry on Qt's thread, then return to CEF.
-	QMetaObject::invokeMethod(
+	const bool posted = QMetaObject::invokeMethod(
 		qApp,
 		[browserElements, url, startHidden, keepOnTop, request_context]() {
 			if (browserElements->closed)
@@ -505,9 +526,26 @@ void SlBrowser::attachCefBrowser(std::shared_ptr<BrowserElements> browserElement
 			const qreal scaleFactor = widget->devicePixelRatioF();
 			const int width = hasClientRect ? clientRect.right - clientRect.left : static_cast<int>(widget->width() * scaleFactor);
 			const int height = hasClientRect ? clientRect.bottom - clientRect.top : static_cast<int>(widget->height() * scaleFactor);
-			CefPostTask(TID_UI, base::BindOnce(&attachCefBrowserWithWindow, browserElements, url, startHidden, keepOnTop, request_context, parentWindow, width, height));
+			if (!CefPostTask(TID_UI, base::BindOnce(&attachCefBrowserWithWindow, browserElements, url, startHidden, keepOnTop, request_context, parentWindow, width, height)))
+			{
+				auto &app = SlBrowser::instance();
+				if (browserElements->isMain)
+					app.stopWindowTasks();
+				else
+					app.queueDestroyCefBrowser(browserElements->uid, browserElements);
+			}
 		},
 		Qt::QueuedConnection);
+
+	if (!posted)
+	{
+		auto &app = SlBrowser::instance();
+		replyCreated(browserElements, "the browser window is unavailable");
+		if (browserElements->isMain)
+			app.stopWindowTasks();
+		else
+			app.queueDestroyCefBrowser(browserElements->uid, browserElements);
+	}
 }
 
 /*static*/
@@ -533,17 +571,28 @@ void SlBrowser::attachCefBrowserWithWindow(std::shared_ptr<BrowserElements> brow
 
 	browserElements->browser = CefBrowserHost::CreateBrowserSync(window_info, browserElements->client.get(), url, browser_settings, extra_info, request_context);
 
+	auto &app = SlBrowser::instance();
 	if (!browserElements->browser)
 	{
 		replyCreated(browserElements, "failed to create the browser");
-		SlBrowser::instance().queueDestroyCefBrowser(browserElements->uid);
+		if (browserElements->isMain)
+			app.stopWindowTasks();
+		else
+			app.queueDestroyCefBrowser(browserElements->uid, browserElements);
 		return;
 	}
 
-	QMetaObject::invokeMethod(
+	if (browserElements->isMain)
+	{
+		std::lock_guard<std::mutex> lock(app.m_windowMutex);
+		app.m_browserReady = !app.m_windowClosing;
+	}
+
+	const bool posted = QMetaObject::invokeMethod(
 		qApp,
 		[browserElements, startHidden, keepOnTop]() {
-			if (!browserElements->closed)
+			auto &app = SlBrowser::instance();
+			if (!browserElements->closed && !app.m_windowClosing)
 			{
 				auto *widget = browserElements->widget;
 				if (startHidden)
@@ -554,12 +603,10 @@ void SlBrowser::attachCefBrowserWithWindow(std::shared_ptr<BrowserElements> brow
 
 					if (keepOnTop && !WindowsFunctions::TestOffscreen())
 					{
-						// Keep the main window in front briefly without touching its widget from a worker thread.
-						std::weak_ptr<BrowserElements> weak = browserElements;
 						for (int i = 0; i < 10; ++i)
-							QTimer::singleShot(i * 100, widget, [weak, widget]() {
-								if (auto elements = weak.lock(); elements && !elements->closed)
-									::SetForegroundWindow((HWND)widget->winId());
+							QTimer::singleShot(i * 100, widget, [widget]() {
+								if (!SlBrowser::instance().m_windowClosing && !widget->isHidden())
+									widget->activateWindow();
 							});
 					}
 				}
@@ -576,9 +623,122 @@ void SlBrowser::attachCefBrowserWithWindow(std::shared_ptr<BrowserElements> brow
 				widget->scheduleBrowserSizeSync();
 			}
 
-			CefPostTask(TID_UI, base::BindOnce(&finishBrowserCreation, browserElements));
+			if (!CefPostTask(TID_UI, base::BindOnce(&finishBrowserCreation, browserElements)))
+			{
+				if (browserElements->isMain)
+					app.stopWindowTasks();
+				else
+					app.queueDestroyCefBrowser(browserElements->uid, browserElements);
+				return;
+			}
+
+			if (browserElements->isMain && !app.m_windowClosing)
+				app.finishWindowStartup(*browserElements->widget);
 		},
 		Qt::QueuedConnection);
+
+	if (!posted)
+	{
+		replyCreated(browserElements, "the browser window is unavailable");
+		if (browserElements->isMain)
+			app.stopWindowTasks();
+		else
+			app.queueDestroyCefBrowser(browserElements->uid, browserElements);
+	}
+}
+
+void SlBrowser::finishWindowStartup(SlBrowserWidget &widget)
+{
+	std::vector<WindowTask> pendingTasks;
+	{
+		std::lock_guard lock(m_windowMutex);
+		if (m_windowClosing)
+			return;
+		m_windowReady = true;
+		pendingTasks.swap(m_pendingWindowTasks);
+	}
+	for (auto &task : pendingTasks)
+	{
+		if (m_windowClosing)
+			break;
+		task(widget);
+	}
+}
+
+bool SlBrowser::postWindowTask(WindowTask task)
+{
+	std::lock_guard lock(m_windowMutex);
+	if (m_windowClosing)
+		return false;
+	if (!m_windowReady)
+	{
+		// The gRPC server can receive requests before CEF creates the child window.
+		m_pendingWindowTasks.push_back(std::move(task));
+		return true;
+	}
+	auto *widget = m_mainBrowser->widget;
+	return QMetaObject::invokeMethod(widget, [this, widget, task = std::move(task)]() {
+		if (!m_windowClosing)
+			task(*widget);
+	}, Qt::QueuedConnection);
+}
+
+void SlBrowser::stopWindowTasks()
+{
+	std::lock_guard lock(m_windowMutex);
+	m_windowClosing = true;
+	m_browserReady = false;
+	m_pendingWindowTasks.clear();
+}
+
+bool SlBrowser::showWindowFromPlugin()
+{
+	return postWindowTask([this](QWidget &window) {
+		if (window.isHidden())
+		{
+			CefPostTask(TID_UI, base::BindOnce([]() {
+				auto &app = instance();
+				const auto &main = app.m_mainBrowser;
+				if (app.getMainLoadingInProgress() || app.getMainPageSuccess() || !main || !main->browser)
+					return;
+				if (auto frame = main->browser->GetMainFrame())
+				{
+					app.setMainLoadingInProgress(true);
+					frame->LoadURL(getDefaultUrl());
+				}
+			}));
+			window.show();
+		}
+
+		if (!window.isHidden())
+			activateWindow(window);
+		saveHiddenState(window.isHidden());
+	});
+}
+
+static void CALLBACK forceForegroundOnWorker(PTP_CALLBACK_INSTANCE, void *context)
+{
+	auto hwnd = static_cast<HWND>(context);
+	DWORD processId = 0;
+	if (!::IsWindow(hwnd) || !::GetWindowThreadProcessId(hwnd, &processId) || processId != ::GetCurrentProcessId())
+		return;
+
+	// AttachThreadInput requires the worker to have a Win32 message queue.
+	MSG message{};
+	::PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE);
+	WindowsFunctions::ForceForegroundWindow(hwnd);
+}
+
+void SlBrowser::activateWindow(QWidget &window)
+{
+	if (window.isMinimized())
+	{
+		window.setWindowState(window.windowState() & ~Qt::WindowMinimized);
+		window.show();
+	}
+	window.raise();
+	if (!window.isHidden() && !::TrySubmitThreadpoolCallback(&forceForegroundOnWorker, reinterpret_cast<HWND>(window.winId()), nullptr))
+		window.activateWindow();
 }
 
 #if CHROME_VERSION_BUILD > 6533
@@ -972,6 +1132,7 @@ void SlBrowser::cleanupCefBrowser_Internal(std::shared_ptr<BrowserElements> brow
 
 void SlBrowser::browserShutdown()
 {
+	stopWindowTasks();
 	g_tabProfiles.clear();
 	CefClearSchemeHandlerFactories();
 	CefShutdown();
@@ -1150,7 +1311,13 @@ void SlBrowser::DebugInputThread()
 		if (!url.empty())
 		{
 			std::cout << ";" << std::endl;
-			SlBrowser::instance().m_mainBrowser->browser->GetMainFrame()->LoadURL(url);
+			CefPostTask(TID_UI, base::BindOnce([](std::string newUrl) {
+				const auto &main = instance().m_mainBrowser;
+				if (!main || !main->browser)
+					return;
+				if (auto frame = main->browser->GetMainFrame())
+					frame->LoadURL(newUrl);
+			}, url));
 		}
 		else
 		{

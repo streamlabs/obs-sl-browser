@@ -8,7 +8,9 @@
 #include <QEvent>
 #include <QTimer>
 #include <QVBoxLayout>
-#include <iostream>
+#include <include/base/cef_callback.h>
+#include <include/wrapper/cef_closure_task.h>
+#include <utility>
 
 SlBrowserWidget::SlBrowserWidget()
 {
@@ -95,16 +97,7 @@ void SlBrowserWidget::syncBrowserSize()
 	if (width <= 0 || height <= 0)
 		return;
 
-	class BrowserTask : public CefTask
-	{
-	public:
-		std::function<void()> task;
-		inline BrowserTask(std::function<void()> task_) : task(task_) {}
-		void Execute() override { task(); }
-		IMPLEMENT_REFCOUNTING(BrowserTask);
-	};
-
-	auto resizeBrowser = [elements, width, height]() {
+	CefPostTask(TID_UI, base::BindOnce([](const std::shared_ptr<BrowserElements> &elements, int width, int height) {
 		if (elements->closed || !elements->browser)
 			return;
 
@@ -114,8 +107,7 @@ void SlBrowserWidget::syncBrowserSize()
 
 		::SetWindowPos((HWND)handle, nullptr, 0, 0, width, height, SWP_NOMOVE | SWP_NOOWNERZORDER | SWP_NOZORDER);
 		::SendMessage((HWND)handle, WM_SIZE, 0, MAKELPARAM(width, height));
-	};
-	CefPostTask(TID_UI, CefRefPtr<BrowserTask>(new BrowserTask(resizeBrowser)));
+	}, std::move(elements), width, height));
 }
 
 void SlBrowserWidget::showEvent(QShowEvent *event)

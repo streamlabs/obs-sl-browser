@@ -3,6 +3,7 @@
 
 // Stl
 #include <string>
+#include <utility>
 
 // Obs
 #include <obs.hpp>
@@ -107,7 +108,8 @@ void QtGuiModifications::init()
 		[](void *data, obs_hotkey_id id, bool pressed) {
 			if (id == QtGuiModifications::instance().m_streamingHotkeyId)
 			{
-				QtGuiModifications::instance().onStartStreamingRequest();
+				if (pressed)
+					QtPostTask([]() { QtGuiModifications::instance().onStartStreamingRequest(); });
 			}
 			else
 			{
@@ -160,6 +162,9 @@ void QtGuiModifications::handle_obs_frontend_event(obs_frontend_event event, voi
 {
 	switch (event)
 	{
+	case OBS_FRONTEND_EVENT_EXIT:
+		QtGuiModifications::instance().stop();
+		break;
 	case OBS_FRONTEND_EVENT_STREAMING_STARTING:
 	{
 		if (!QtGuiModifications::instance().m_streamKeyCache.empty())
@@ -179,13 +184,17 @@ void QtGuiModifications::handle_obs_frontend_event(obs_frontend_event event, voi
 
 void QtGuiModifications::onStartStreamingRequest()
 {
-	if (!m_jsToCallOnStreamClick.empty())
+	if (m_closing)
+		return;
+
+	std::string javascript;
 	{
-		// Run thread as to not block
-		std::thread([&]() {
-			if (auto *client = GrpcPlugin::instance().getClient())
-				client->send_executeJavascript(m_jsToCallOnStreamClick);
-		}).detach();
+		std::lock_guard<std::recursive_mutex> grd(m_mutex);
+		javascript = m_jsToCallOnStreamClick;
+	}
+	if (!javascript.empty())
+	{
+		GrpcPlugin::instance().sendJavascriptAsync(std::move(javascript));
 		return;
 	}
 
@@ -195,10 +204,19 @@ void QtGuiModifications::onStartStreamingRequest()
 
 void QtGuiModifications::copyStylesOfObsButton()
 {
-	m_sl_streamButton->setText(m_obs_streamButton->text());
+	const auto text = m_obs_streamButton->text();
+	if (m_sl_streamButton->text() != text)
+		m_sl_streamButton->setText(text);
+
 	m_sl_streamButton->setEnabled(true);
-	m_sl_streamButton->setStyleSheet(m_obs_streamButton->styleSheet());
-	m_sl_streamButton->setMenu(m_obs_streamButton->menu());
+
+	const auto styleSheet = m_obs_streamButton->styleSheet();
+	if (m_sl_streamButton->styleSheet() != styleSheet)
+		m_sl_streamButton->setStyleSheet(styleSheet);
+
+	auto *menu = m_obs_streamButton->menu();
+	if (m_sl_streamButton->menu() != menu)
+		m_sl_streamButton->setMenu(menu);
 }
 
 void QtGuiModifications::stop()
