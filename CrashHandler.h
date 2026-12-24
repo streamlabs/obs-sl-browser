@@ -1,10 +1,14 @@
 #pragma once
 
 #include <Dbghelp.h>
+#include <algorithm>
+#include <atomic>
 #include <charconv>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -13,13 +17,10 @@
 #include <new>
 #include <sstream>
 #include <iomanip>
-#include <detours.h>
+#include <intrin.h>
 #include <ShlObj.h>
-#include <psapi.h>
 
 #include "WindowsFunctions.h"
-
-#pragma comment(lib, "Psapi.lib")
 
 class CrashHandler
 {
@@ -204,6 +205,7 @@ public:
 		HANDLE m_snapshot = INVALID_HANDLE_VALUE;
 	};
 
+	void reportBeforePreviousFilter() { m_reportBeforePreviousFilter.store(true, std::memory_order_release); }
 	void setUploadMsg(const std::string &msg) { m_uploadMessage = msg; }
 	void setUploadTitle(const std::string &msg) { m_uploadTitle = msg; }
 	void setErrorMsg(const std::string &msg) { m_errorMessage = msg; }
@@ -228,13 +230,50 @@ private:
 	std::string m_obsRuntimeVersion;
 	std::vector<std::filesystem::path> m_logfilePaths;
 	LPTOP_LEVEL_EXCEPTION_FILTER m_normalCrashHandler = nullptr;
+	std::atomic<bool> m_reportBeforePreviousFilter{false};
+	std::atomic<DWORD> m_reportingThreadId{0};
+	// A timestamp records when dump creation starts. Reserve two values for terminal states.
+	static constexpr ULONGLONG kReportFinished = UINT64_MAX;
+	static constexpr ULONGLONG kReportTimedOut = kReportFinished - 1;
+	std::atomic<ULONGLONG> m_reportProgress{0};
+	void *volatile *m_hostExitSlot = nullptr;
 
 private:
 	static constexpr DWORD kFreezeException = 0xE0534C01;
 	inline static thread_local const FreezeReport *t_freezeReport = nullptr;
 	inline static thread_local ULONGLONG t_freezePromptElapsedMs = 0;
 
-	CrashHandler() { m_normalCrashHandler = ::SetUnhandledExceptionFilter(unhandledHandler); }
+	CrashHandler()
+	{
+		m_hostExitSlot = findHostExitImport();
+		m_normalCrashHandler = ::SetUnhandledExceptionFilter(unhandledHandler);
+	}
+
+	[[noreturn]] static void terminateCrashedProcess(UINT status)
+	{
+		// Skip CRT and DLL teardown in a process that may still hold locks.
+		TerminateProcess(GetCurrentProcess(), status);
+		__fastfail(FAST_FAIL_FATAL_APP_EXIT);
+	}
+
+	void waitForReport(UINT timeoutStatus)
+	{
+		// A waiting thread can hold a lock the reporter needs. Give the native
+		// handler time to finish, then allow a fresh window to dump and upload.
+		constexpr ULONGLONG timeoutMs = 120000;
+		const ULONGLONG waitStartedAt = GetTickCount64();
+		for (;;)
+		{
+			const ULONGLONG now = GetTickCount64();
+			ULONGLONG progress = m_reportProgress.load();
+			if (progress == kReportFinished)
+				return;
+			// Commit to termination only while the phase that timed out is still current.
+			if (progress == kReportTimedOut || (now >= (std::max)(waitStartedAt, progress) + timeoutMs && m_reportProgress.compare_exchange_strong(progress, kReportTimedOut)))
+				terminateCrashedProcess(timeoutStatus);
+			Sleep(50);
+		}
+	}
 
 private:
 	static bool writeMinidump(HANDLE process, HANDLE file, MINIDUMP_TYPE type, MINIDUMP_EXCEPTION_INFORMATION *exception,
@@ -251,10 +290,10 @@ private:
 		return written;
 	}
 
-	static void makeMinidump(EXCEPTION_POINTERS *e)
+	static void makeMinidump(EXCEPTION_POINTERS *e, DWORD faultingThreadId)
 	{
 		MINIDUMP_EXCEPTION_INFORMATION exceptionInfo;
-		exceptionInfo.ThreadId = GetCurrentThreadId();
+		exceptionInfo.ThreadId = faultingThreadId;
 		exceptionInfo.ExceptionPointers = e;
 		exceptionInfo.ClientPointers = FALSE;
 	
@@ -283,9 +322,6 @@ private:
 
 		std::error_code ec;
 		std::filesystem::create_directories(prefix, ec);
-
-		if (!instance().m_errorMessage.empty())
-		    MessageBoxA(NULL, instance().m_errorMessage.c_str(), instance().m_errorTitle.c_str(), MB_OK | MB_ICONERROR | MB_TASKMODAL);
 
 		HANDLE hFileStackDmp = CreateFileW(finalPath_StackDmp.c_str(), GENERIC_WRITE, FILE_SHARE_READ, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
 	
@@ -510,58 +546,191 @@ private:
 		WindowsFunctions::HTTPRequest(uri, method, headers, &httpCode, timeoutMS, response, payload, "application/json");
 	}
 
-	EXCEPTION_POINTERS *m_exceptionPointers = nullptr;
+	using ExitFunction = void (__cdecl *)(int);
 
-	// Detour function
-	static void MyExit(int status)
+	struct CrashContext
 	{
-		// OBS crash handler calls exit() at the end
-		makeMinidump(instance().m_exceptionPointers);
-		instance().m_exceptionPointers = nullptr;
+		EXCEPTION_POINTERS *exception;
+		DWORD threadId;
+		bool reported = false;
+	};
+
+	inline static thread_local CrashContext *t_crashContext = nullptr;
+
+	static void attemptReport(const CrashContext &context)
+	{
+		try
+		{
+			makeMinidump(context.exception, context.threadId);
+		}
+		catch (...)
+		{
+			// An upload or dump preparation failure must still allow process termination.
+		}
 	}
 
-	static LONG CALLBACK unhandledHandler(EXCEPTION_POINTERS* e)
+	static void reportWithExceptionGuard(CrashContext &context)
 	{
-		instance().m_exceptionPointers = e;
-
-		// Override exit function
-		if (instance().m_normalCrashHandler)
+		bool reportStarted = false;
+		__try
 		{
-		    HMODULE hModules[1024];
-		    DWORD cbNeeded;
-		    if (EnumProcessModules(GetCurrentProcess(), hModules, sizeof(hModules), &cbNeeded))
-		    {
-			    for (unsigned int i = 0; i < (cbNeeded / sizeof(HMODULE)); i++)
-			    {
-				    char szModuleName[MAX_PATH];
-				    if (GetModuleFileNameExA(GetCurrentProcess(), hModules[i], szModuleName, sizeof(szModuleName)))
-				    {
-					    if (strstr(szModuleName, "msvcrt.dll") || strstr(szModuleName, "ucrtbase.dll"))
-					    {
-						    FARPROC pExit = GetProcAddress(hModules[i], "exit");
-
-						    if (pExit != NULL)
-						    {
-							    // Hook the exit function in the main module
-							    DetourTransactionBegin();
-							    DetourUpdateThread(GetCurrentThread());
-							    DetourAttach((void **)&pExit, (void *)MyExit);
-							    DetourTransactionCommit();
-						    }
-					    }
-				    }
-			    }
-		    }
-
-		    // If not handled, call the previous filter if it exists
-		    if (instance().m_normalCrashHandler != nullptr)
-			    instance().m_normalCrashHandler(e);
+			if (context.reported)
+				return;
+			context.reported = true;
+			ULONGLONG notStarted = 0;
+			if (!instance().m_reportProgress.compare_exchange_strong(notStarted, GetTickCount64()))
+				return;
+			reportStarted = true;
+			attemptReport(context);
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER)
+		{
+			// A second hardware fault during reporting must not prevent process termination.
 		}
 
-		// Run ours if haven't yet
-		if (instance().m_exceptionPointers != nullptr)
-			makeMinidump(e);
+		if (!reportStarted)
+			return;
+		__try
+		{
+			const auto &handler = instance();
+			if (!handler.m_errorMessage.empty())
+				MessageBoxA(NULL, handler.m_errorMessage.c_str(), handler.m_errorTitle.c_str(), MB_OK | MB_ICONERROR | MB_TASKMODAL);
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER)
+		{
+			// A dialog fault must not prevent process termination.
+		}
+	}
 
-		return EXCEPTION_CONTINUE_SEARCH;
+	[[noreturn]] static void __cdecl exitWithReport(int status)
+	{
+		if (t_crashContext)
+			reportWithExceptionGuard(*t_crashContext);
+		else
+			// An unrelated exit through the temporary hook must not interrupt the crash report.
+			instance().waitForReport(static_cast<UINT>(status));
+
+		terminateCrashedProcess(static_cast<UINT>(status));
+	}
+
+	static LONG callPreviousFilter(LPTOP_LEVEL_EXCEPTION_FILTER filter, EXCEPTION_POINTERS *e)
+	{
+		__try
+		{
+			return filter(e);
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER)
+		{
+			// The original fault context is still available if OBS faults while handling it.
+			return EXCEPTION_CONTINUE_SEARCH;
+		}
+	}
+
+	static bool replaceExitImport(void *volatile *slot, ExitFunction expected, ExitFunction replacement)
+	{
+		auto *address = const_cast<void **>(slot);
+		DWORD protection = 0;
+		if (!VirtualProtect(address, sizeof(*slot), PAGE_READWRITE, &protection))
+			return false;
+
+		void *previous = InterlockedCompareExchangePointer(
+			slot, reinterpret_cast<void *>(replacement), reinterpret_cast<void *>(expected));
+		DWORD ignored;
+		VirtualProtect(address, sizeof(*slot), protection, &ignored);
+		return previous == reinterpret_cast<void *>(expected);
+	}
+
+	static void *volatile *findHostExitImport()
+	{
+		const auto *image = reinterpret_cast<const BYTE *>(GetModuleHandleW(nullptr));
+		if (!image)
+			return nullptr;
+		const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(image);
+		if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < static_cast<LONG>(sizeof(IMAGE_DOS_HEADER)))
+			return nullptr;
+		const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(image + dos->e_lfanew);
+		if (nt->Signature != IMAGE_NT_SIGNATURE ||
+		    nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_IMPORT)
+			return nullptr;
+		const DWORD imageSize = nt->OptionalHeader.SizeOfImage;
+		const auto &imports = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+		if (imageSize < sizeof(IMAGE_THUNK_DATA) ||
+		    !imports.VirtualAddress || imports.VirtualAddress >= imageSize ||
+		    imports.Size > imageSize - imports.VirtualAddress)
+			return nullptr;
+
+		const auto *descriptor = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR *>(image + imports.VirtualAddress);
+		for (DWORD i = 0; i < imports.Size / sizeof(*descriptor) && descriptor[i].Name; ++i)
+		{
+			DWORD name = descriptor[i].OriginalFirstThunk;
+			DWORD entry = descriptor[i].FirstThunk;
+			if (!name || !entry)
+				continue;
+
+			for (; name <= imageSize - sizeof(IMAGE_THUNK_DATA) && entry <= imageSize - sizeof(IMAGE_THUNK_DATA);
+			     name += sizeof(IMAGE_THUNK_DATA), entry += sizeof(IMAGE_THUNK_DATA))
+			{
+				const auto *lookup = reinterpret_cast<const IMAGE_THUNK_DATA *>(image + name);
+				const auto data = lookup->u1.AddressOfData;
+				if (!data)
+					break;
+				if (IMAGE_SNAP_BY_ORDINAL(data) ||
+				    data > imageSize - offsetof(IMAGE_IMPORT_BY_NAME, Name) - sizeof("exit"))
+					continue;
+				const auto *import = reinterpret_cast<const IMAGE_IMPORT_BY_NAME *>(image + data);
+				if (std::memcmp(import->Name, "exit", sizeof("exit")) != 0)
+					continue;
+
+				return reinterpret_cast<void *volatile *>(const_cast<BYTE *>(image + entry));
+			}
+		}
+		return nullptr;
+	}
+
+	ExitFunction hookHostExit()
+	{
+		if (!m_hostExitSlot)
+			return nullptr;
+		const auto original = reinterpret_cast<ExitFunction>(*m_hostExitSlot);
+		return original && replaceExitImport(m_hostExitSlot, original, exitWithReport) ? original : nullptr;
+	}
+
+	static LONG CALLBACK unhandledHandler(EXCEPTION_POINTERS *e)
+	{
+		auto &handler = instance();
+		const DWORD threadId = GetCurrentThreadId();
+		DWORD reportingThreadId = 0;
+		if (!handler.m_reportingThreadId.compare_exchange_strong(reportingThreadId, threadId))
+		{
+			// A nested fault on the reporting thread must never wait on itself.
+			if (reportingThreadId != threadId)
+				handler.waitForReport(e->ExceptionRecord->ExceptionCode);
+			return EXCEPTION_CONTINUE_SEARCH;
+		}
+
+		CrashContext context{e, threadId};
+		t_crashContext = &context;
+		LONG result = EXCEPTION_CONTINUE_SEARCH;
+		ExitFunction originalExit = nullptr;
+		if (handler.m_normalCrashHandler)
+		{
+			// OBS's filter handles its own report first. The proxy's CRT filter
+			// can fail-fast on C++ exceptions, so the proxy reports before calling it.
+			if (!handler.m_reportBeforePreviousFilter.load(std::memory_order_acquire))
+				originalExit = handler.hookHostExit();
+			if (!originalExit)
+				reportWithExceptionGuard(context);
+			result = callPreviousFilter(handler.m_normalCrashHandler, e);
+		}
+
+		// Cover a missing previous filter or an OBS filter that returned without exiting.
+		reportWithExceptionGuard(context);
+		if (originalExit)
+			replaceExitImport(handler.m_hostExitSlot, exitWithReport, originalExit);
+		t_crashContext = nullptr;
+		ULONGLONG progress = handler.m_reportProgress.load();
+		if (progress != kReportTimedOut)
+			handler.m_reportProgress.compare_exchange_strong(progress, kReportFinished);
+		return result;
 	}
 };
