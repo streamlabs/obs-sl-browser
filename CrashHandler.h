@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Dbghelp.h>
+#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <cstddef>
@@ -204,6 +205,7 @@ public:
 		HANDLE m_snapshot = INVALID_HANDLE_VALUE;
 	};
 
+	void reportBeforePreviousFilter() { m_reportBeforePreviousFilter.store(true, std::memory_order_release); }
 	void setUploadMsg(const std::string &msg) { m_uploadMessage = msg; }
 	void setUploadTitle(const std::string &msg) { m_uploadTitle = msg; }
 	void setErrorMsg(const std::string &msg) { m_errorMessage = msg; }
@@ -228,9 +230,12 @@ private:
 	std::string m_obsRuntimeVersion;
 	std::vector<std::filesystem::path> m_logfilePaths;
 	LPTOP_LEVEL_EXCEPTION_FILTER m_normalCrashHandler = nullptr;
+	std::atomic<bool> m_reportBeforePreviousFilter{false};
 	std::atomic<DWORD> m_reportingThreadId{0};
-	std::atomic<bool> m_filterFinished{false};
-	HANDLE m_filterFinishedEvent = nullptr;
+	// A timestamp records when dump creation starts. Reserve two values for terminal states.
+	static constexpr ULONGLONG kReportFinished = UINT64_MAX;
+	static constexpr ULONGLONG kReportTimedOut = kReportFinished - 1;
+	std::atomic<ULONGLONG> m_reportProgress{0};
 	void *volatile *m_hostExitSlot = nullptr;
 
 private:
@@ -240,25 +245,34 @@ private:
 
 	CrashHandler()
 	{
-		m_filterFinishedEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 		m_hostExitSlot = findHostExitImport();
 		m_normalCrashHandler = ::SetUnhandledExceptionFilter(unhandledHandler);
 	}
 
-	~CrashHandler()
+	[[noreturn]] static void terminateCrashedProcess(UINT status)
 	{
-		if (m_filterFinishedEvent)
-			CloseHandle(m_filterFinishedEvent);
+		// Skip CRT and DLL teardown in a process that may still hold locks.
+		TerminateProcess(GetCurrentProcess(), status);
+		__fastfail(FAST_FAIL_FATAL_APP_EXIT);
 	}
 
-	void waitForReport() const
+	void waitForReport(UINT timeoutStatus)
 	{
-		if (m_filterFinishedEvent && WaitForSingleObject(m_filterFinishedEvent, INFINITE) == WAIT_OBJECT_0)
-			return;
-
-		// Keep the first fault in charge even if Windows could not allocate the event.
-		while (!m_filterFinished.load(std::memory_order_acquire))
+		// A waiting thread can hold a lock the reporter needs. Give the native
+		// handler time to finish, then allow a fresh window to dump and upload.
+		constexpr ULONGLONG timeoutMs = 120000;
+		const ULONGLONG waitStartedAt = GetTickCount64();
+		for (;;)
+		{
+			const ULONGLONG now = GetTickCount64();
+			ULONGLONG progress = m_reportProgress.load();
+			if (progress == kReportFinished)
+				return;
+			// Commit to termination only while the phase that timed out is still current.
+			if (progress == kReportTimedOut || (now >= (std::max)(waitStartedAt, progress) + timeoutMs && m_reportProgress.compare_exchange_strong(progress, kReportTimedOut)))
+				terminateCrashedProcess(timeoutStatus);
 			Sleep(50);
+		}
 	}
 
 private:
@@ -309,9 +323,6 @@ private:
 		std::error_code ec;
 		std::filesystem::create_directories(prefix, ec);
 
-		if (!instance().m_errorMessage.empty())
-		    MessageBoxA(NULL, instance().m_errorMessage.c_str(), instance().m_errorTitle.c_str(), MB_OK | MB_ICONERROR | MB_TASKMODAL);
-
 		HANDLE hFileStackDmp = CreateFileW(finalPath_StackDmp.c_str(), GENERIC_WRITE, FILE_SHARE_READ, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
 	
 		if (hFileStackDmp != INVALID_HANDLE_VALUE)
@@ -325,6 +336,10 @@ private:
 			sendReportToSentry(instance().m_logfilePaths, finalPath_StackDmp, instance().m_sentryURI, e);
 		    std::filesystem::remove(finalPath_StackDmp, ec);
 		}
+
+		// Send the report before waiting for the user to dismiss the crash dialog.
+		if (!instance().m_errorMessage.empty())
+			MessageBoxA(NULL, instance().m_errorMessage.c_str(), instance().m_errorTitle.c_str(), MB_OK | MB_ICONERROR | MB_TASKMODAL);
 
 		// todo
 		
@@ -551,6 +566,9 @@ private:
 		if (context.reported)
 			return;
 		context.reported = true;
+		ULONGLONG notStarted = 0;
+		if (!instance().m_reportProgress.compare_exchange_strong(notStarted, GetTickCount64()))
+			return;
 		try
 		{
 			makeMinidump(context.exception, context.threadId);
@@ -579,11 +597,9 @@ private:
 			reportWithExceptionGuard(*t_crashContext);
 		else
 			// An unrelated exit through the temporary hook must not interrupt the crash report.
-			instance().waitForReport();
+			instance().waitForReport(static_cast<UINT>(status));
 
-		// Do not run CRT or DLL teardown in a process that may hold locks on faulting threads.
-		TerminateProcess(GetCurrentProcess(), static_cast<UINT>(status));
-		__fastfail(FAST_FAIL_FATAL_APP_EXIT);
+		terminateCrashedProcess(static_cast<UINT>(status));
 	}
 
 	static LONG callPreviousFilter(LPTOP_LEVEL_EXCEPTION_FILTER filter, EXCEPTION_POINTERS *e)
@@ -675,9 +691,9 @@ private:
 		DWORD reportingThreadId = 0;
 		if (!handler.m_reportingThreadId.compare_exchange_strong(reportingThreadId, threadId))
 		{
-			// Only the first faulting thread may initiate termination while reporting is active.
+			// A nested fault on the reporting thread must never wait on itself.
 			if (reportingThreadId != threadId)
-				handler.waitForReport();
+				handler.waitForReport(e->ExceptionRecord->ExceptionCode);
 			return EXCEPTION_CONTINUE_SEARCH;
 		}
 
@@ -687,21 +703,23 @@ private:
 		ExitFunction originalExit = nullptr;
 		if (handler.m_normalCrashHandler)
 		{
-			// Redirect only the host's imported exit(), leaving the CRT code and other modules alone.
-			originalExit = handler.hookHostExit();
+			// OBS's filter handles its own report first. The proxy's CRT filter
+			// can fail-fast on C++ exceptions, so the proxy reports before calling it.
+			if (!handler.m_reportBeforePreviousFilter.load(std::memory_order_acquire))
+				originalExit = handler.hookHostExit();
 			if (!originalExit)
 				reportWithExceptionGuard(context);
 			result = callPreviousFilter(handler.m_normalCrashHandler, e);
 		}
 
-		// Covers the proxy process and any previous filter that returns instead of exiting.
+		// Cover a missing previous filter or an OBS filter that returned without exiting.
 		reportWithExceptionGuard(context);
-		t_crashContext = nullptr;
 		if (originalExit)
 			replaceExitImport(handler.m_hostExitSlot, exitWithReport, originalExit);
-		handler.m_filterFinished.store(true, std::memory_order_release);
-		if (handler.m_filterFinishedEvent)
-			SetEvent(handler.m_filterFinishedEvent);
+		t_crashContext = nullptr;
+		ULONGLONG progress = handler.m_reportProgress.load();
+		if (progress != kReportTimedOut)
+			handler.m_reportProgress.compare_exchange_strong(progress, kReportFinished);
 		return result;
 	}
 };

@@ -6,6 +6,7 @@ int main(int argc, char *argv[])
 	if (argc > 1 && std::string_view(argv[1]) == "--capture-ui-freeze")
 		return argc == 3 ? CrashHandler::FreezeReport::runHelper(argv[2]) : EXIT_FAILURE;
 
+	CrashHandler::instance().reportBeforePreviousFilter();
 	CrashHandler::instance().setErrorTitle("Streamlabs Plugin");
 	CrashHandler::instance().setErrorMsg("The browser for Streamlabs has stopped working. You will need to restart OBS to continue using the plugin correctly.");
 	CrashHandler::instance().setUploadTitle("Streamlabs Plugin");
