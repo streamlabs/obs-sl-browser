@@ -43,6 +43,7 @@ public:
 
 	void sendJavascriptAsync(std::string javascript);
 	void toggleWindowVisibilityAsync();
+	void beginShutdown();
 	void stop();
 
 	// Null until connectToClient() has published the channel. The grpc server starts accepting

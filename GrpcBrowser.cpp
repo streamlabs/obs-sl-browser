@@ -86,6 +86,8 @@ bool grpc_proxy_objClient::send_js_api(const std::string &funcName, const std::s
 
 	grpc_js_api_Reply reply;
 	grpc::ClientContext context;
+	// This call runs on the CEF UI thread and may race with OBS closing its listener.
+	context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(3));
 	grpc::Status status = stub_->com_grpc_js_api(&context, request, &reply);
 
 	if (!status.ok())

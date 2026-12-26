@@ -386,6 +386,7 @@ void obs_module_post_load(void)
 			TerminateProcess(g_browserProcessInfo.hProcess, EXIT_SUCCESS);
 			CloseHandle(g_browserProcessInfo.hProcess);
 			CloseHandle(g_browserProcessInfo.hThread);
+			g_browserProcessInfo = {};
 		}
 		blog(LOG_ERROR, "[SL_PLUGIN]: obs_module_post_load exit startServer");
 	} else {
@@ -425,13 +426,19 @@ void obs_module_post_load(void)
 
 void obs_module_unload(void)
 {
+	GrpcPlugin::instance().beginShutdown();
+
 	// Terminates the browser process (it shouldn't exist)
 	g_browserTerminating = true;
-	::TerminateProcess(g_browserProcessInfo.hProcess, EXIT_SUCCESS);
+	if (g_browserProcessInfo.hProcess)
+		::TerminateProcess(g_browserProcessInfo.hProcess, EXIT_SUCCESS);
 	if (g_browserWatchThread.joinable())
 		g_browserWatchThread.join();
-	::CloseHandle(g_browserProcessInfo.hProcess);
-	::CloseHandle(g_browserProcessInfo.hThread);
+	if (g_browserProcessInfo.hProcess)
+		::CloseHandle(g_browserProcessInfo.hProcess);
+	if (g_browserProcessInfo.hThread)
+		::CloseHandle(g_browserProcessInfo.hThread);
+	g_browserProcessInfo = {};
 
 	// JS handler needs to be stopped before Grpc or crash
 	PluginJsHandler::instance().stop();
