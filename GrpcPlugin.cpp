@@ -174,7 +174,7 @@ void GrpcPlugin::senderThread()
 	}
 }
 
-void GrpcPlugin::stop()
+void GrpcPlugin::beginShutdown()
 {
 	{
 		std::lock_guard lock(m_sendMutex);
@@ -182,18 +182,26 @@ void GrpcPlugin::stop()
 		m_pendingSends.clear();
 	}
 	m_sendReady.notify_one();
-	if (m_sender.joinable())
-		m_sender.join();
 
 	if (m_server != nullptr)
 	{
-		m_server->Shutdown();
+		// Cancel open calls, including long-lived health watches. The JS API
+		// handler only enqueues requests and never waits for the OBS UI.
+		m_server->Shutdown(std::chrono::system_clock::now());
 		m_server->Wait();
 		m_server.reset();
+		blog(LOG_INFO, "[SL_PLUGIN]: gRPC listener stopped");
 	}
+	m_serverObj.reset();
+	m_builder.reset();
+}
+
+void GrpcPlugin::stop()
+{
+	beginShutdown();
+	if (m_sender.joinable())
+		m_sender.join();
 
 	m_clientReady.store(false, std::memory_order_release);
 	m_clientObj = nullptr;
-	m_serverObj = nullptr;
-	m_builder = nullptr;
 }

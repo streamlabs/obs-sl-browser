@@ -4485,6 +4485,9 @@ void PluginJsHandler::JS_GET_CANVAS_DIMENSIONS(const json11::Json &params, std::
 void PluginJsHandler::handle_obs_frontend_event(obs_frontend_event event, void *data)
 {
 	PluginJsHandler::instance().updateDetachedGate(event);
+
+	if (event == OBS_FRONTEND_EVENT_SCRIPTING_SHUTDOWN || event == OBS_FRONTEND_EVENT_EXIT)
+		GrpcPlugin::instance().beginShutdown();
 }
 
 /***

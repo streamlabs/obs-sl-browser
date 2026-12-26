@@ -323,11 +323,11 @@ bool BrowserClient::OnProcessMessageReceived(CefRefPtr<CefBrowser> browser, CefR
 	{
 		RegisterCallback(funcid, browser);
 
-		if (!GrpcBrowser::instance().getClient()->send_js_api(name, cefListValueToJSONString(input_args)))
+		auto *client = GrpcBrowser::instance().getClient();
+		if (!client || !client->send_js_api(name, cefListValueToJSONString(input_args)))
 		{
-			// todo; handle
-			abort();
-			return false;
+			if (PopCallback(funcid))
+				sendJavascriptCallback(frame, funcid, Json(Json::object({{"error", "OBS connection unavailable"}})).dump());
 		}
 	}
 
